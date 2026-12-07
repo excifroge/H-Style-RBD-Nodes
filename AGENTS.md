@@ -94,7 +94,56 @@ All are built in `Extension/nodes_rbd.py` and listed in `nodes_rbd.NODES = {kind
 | `RBD Cluster` | `cluster` | Groups pieces into clusters, scales the strength of constraints inside a cluster |
 | `RBD Select` | `select` | Outputs a boolean field: below a height, in a box, in a sphere, by attribute |
 | `RBD Exploded View` | `exploded_view` | Pushes pieces apart for inspection |
+| `RBD Connected Faces` | `connected_faces` | Before the solver: every corner of a cut face remembers the piece it touches and its distance to that piece at rest. Changes no geometry |
 | `RBD Bullet Solver` | `bullet_solver` | Holds the solver settings and, after a bake, plays the result |
+| `RBD Disconnected Faces` | `disconnected_faces` | After the solver: compares with what Connected Faces stored; marks the faces that came apart, or deletes the ones that did not (glass) or the ones that did |
+
+How the two face nodes work, and why:
+- The pairs are found in Geometry Nodes, per face corner, by `_nearest_other_piece`. `Sample Nearest Surface`
+  can restrict a search to one group (`Group ID` equal to a value) but not to "every group but mine", so the
+  search runs once per bit of the piece number in a Repeat Zone: the pieces whose bit differs from the
+  corner's own piece are searched. Every other piece differs in at least one bit and the own piece in none, so
+  the nearest answer over all bits is exactly the nearest other piece, in `ceil(log2(pieces))` passes.
+- Only faces that carry `rbd_connected_target` > 0 can be a partner (the selected faces, and with
+  `Inside Faces Only` only inside faces, on both sides of a pair). The search groups by `target - 1`, never by
+  `piece_id`: geometry joined in after Connected Faces has 0 there and cannot pose as a piece (Join Geometry
+  fills a missing `piece_id` with 0, a valid piece number).
+- The search starts at the face centre (Mode `Faces`: the nearest other piece to the centre is the partner of
+  every corner) or at each corner moved a fifth of the way to the centre (`Face Corners`; exactly on a corner,
+  every piece that meets there is equally near).
+- Pairing runs on the flat cut (`rbd_rest`, the position before Interior Detail). With Detail on, the two sides
+  of a cut are noised separately and lie 1 to 2.2 mm apart (noise 0.02), so pairing on the real surface misses
+  faces. The rest distances that playback compares with are measured on the real surface.
+- A face is paired only when **all** its corners are within `Max Pairing Distance` of the partner piece, and
+  the partner also covers the face centre. A face that is open at rest, at a corner or in the middle (a plate
+  on a frame), is never hidden. The middle is one sample, the face centre (mean of its corners): an opening
+  that is not under the centre is not seen, and on a concave face the centre can lie off the face, which can
+  leave such a face unpaired (always visible).
+- The distance limit has a numerical slack of `1e-6 * (|position| + 1)` at that point only, and at most a
+  tenth of the limit. A slack taken from the bounding box of the whole geometry let far-away geometry widen
+  the limit; without the cap, coordinates 5 km from the object's origin widened it by 5 mm (both found in
+  review, both have a test).
+- `Selection` is stored on the faces (`rbd_cf_sel`) before the positions are flattened, so a field such as
+  `Position.Z > h` sees the faces as they are. The two distances are single values (`_single`).
+- Pairing trusts `rbd_rest`. A node that moves pieces relative to each other between the fracture and
+  Connected Faces leaves `rbd_rest` stale, and a face that is open by then can still be paired. The README
+  asks for Connected Faces before such nodes; nothing checks it.
+- Disconnected Faces measures, per paired corner, the distance to the partner piece now and subtracts the rest
+  distance. Only growth counts (`now - rest > Distance Threshold`), so pieces pressed together a little
+  harder do not open a crack. A face is disconnected as soon as one corner is, or when its partner piece is
+  gone, or when every partner that covered the centre at rest (`rbd_connected_centre` >= 0) has moved away
+  from it. With Face Corners two pieces can share the centre; one sliding off while the other slides on is
+  no crack (a review case, with a test).
+- Corner values are reduced to faces by counting: `Accumulate Field` per `Face of Corner` counts the false
+  corners, and the face is true when the count is 0. Evaluate on Domain FACE alone evaluates its whole input on
+  the face domain, where a position is the face centre and a piece number is the average of the corners'
+  numbers (a real bug before the tests caught it); an average of booleans compared with 0.9999 is wrong on a
+  face with thousands of corners.
+- Missing data is reported with a `Warning` node, and the geometry passes through unchanged in every mode,
+  an attribute of the output's name included (Create Attribute used to overwrite it).
+  `Show` takes a single value and `Exists` of a Named Attribute is a field, so `_lacks()` reduces it with
+  Attribute Statistic first. Disconnected Faces checks all five attributes it reads. A warning only shows if
+  its `Show` output is used downstream.
 
 `RBD Material Fracture` wraps one inner node, the kernel group `RBD Fracture` (`nodes_fracture.py`, kind
 `fracture`), which does the actual cutting. A Voronoi cell is built as the dual of a convex hull and
@@ -121,8 +170,18 @@ Changing any of these breaks files that users have saved, or the link between no
 | `activate_time` | float | Configure | Seconds after the start frame at which the piece is handed to the solver |
 | `density`, `friction`, `bounce` | float | Configure | Negative means "not set": the solver node's value is used |
 | `cluster` | int | Cluster | Cluster number |
+| `rbd_connected` | bool, face corner | Connected Faces | The face of this corner is paired. Its own flag because Join Geometry fills a missing integer attribute with 0, which is a valid piece number |
+| `rbd_connected_piece` | int, face corner | Connected Faces | The piece this corner touches at rest; -1 when not paired |
+| `rbd_connected_dist` | float, face corner | Connected Faces | Distance from the corner to that piece's surface at rest (object space); 0 when not paired |
+| `rbd_connected_centre` | float, face corner | Connected Faces | Distance from the face centre to that piece at rest; -1 when that piece does not cover the centre (Face Corners mode, a face under two pieces) |
+| `rbd_connected_target` | int, face | Connected Faces | `piece_id + 1` on the faces that may be a partner, 0 on the others. Partners are looked up by this number |
+| `disconnected` (name is an input) | bool, face | Disconnected Faces, Mode Create Attribute | The face was paired and has come apart |
 
 `core.PIECE_ATTRIBUTES` lists the ones Python reads; `core.EvalMesh.per_piece(name)` averages them.
+The `rbd_connected*` attributes reach the output of the solver because the frozen pieces are a copy of
+the solver's input with every attribute (`preserve_all_data_layers`), and playback only moves points. An
+object baked before Connected Faces was added has to be baked again. `piece_id` must still mean the same
+pieces downstream: Join Geometry of two independent fractures (both numbered from 0) mixes their pieces.
 
 **Attributes on `Constraint Geometry`**: `piece_id` (int, point: the piece that end of the edge holds),
 `strength` (float, edge), `area` (float, edge), `anchor` (vector, edge: where the two pieces touch).
@@ -333,7 +392,7 @@ A single case can be named after the output folder, as in the last line above.
 | Suite | Covers |
 |---|---|
 | `test_fracture.py` | The cutting kernel: volumes, closed pieces, attributes, UVs, normals, the three patterns |
-| `test_nodes.py` | The RBD nodes end to end. Cases: `material_fracture` (constraint network against the Python reference), `solver`, `pieces` (Assemble, rules, proxy), `forces` (hand-over timing, initial velocity and spin, force fields), `upgrade` (old groups keep values, wires and the animation of their inputs) |
+| `test_nodes.py` | The RBD nodes end to end. Cases: `material_fracture` (constraint network against the Python reference), `solver`, `pieces` (Assemble, rules, proxy), `forces` (hand-over timing, initial velocity and spin, force fields), `faces` (Connected / Disconnected Faces against a Python reference on every frame of a glass bake, the three modes compared by face id, Alembic, and scenes with a known answer: gaps, an open middle, a face under two pieces, joined geometry, missing attributes, Interior Detail), `upgrade` (old groups keep values, wires and the animation of their inputs) |
 | `test_bake.py` | The solver through the legacy path: glue, clusters, anchors, activation, events, cache, undo on failure |
 | `test_export.py` | FBX, VAT, Alembic read back and compared with the bake; merging |
 | `test_stress.py` | Awkward models through the node workflow: open, non-manifold, scaled, parented, tiny, huge, far from the origin |
@@ -492,6 +551,10 @@ Use these as orders of magnitude and as a baseline when you change something. Bl
 | Deforming collider (shape keys) against a rigid one pushing 12 pieces | rigid: pieces travel 2.0 to 3.5 m; deforming: 2.6 to 4.3 m and one passes through; more substeps made it worse |
 | A baked object used as a collider | not felt at all in 1 to 4 bakes out of 12 |
 | Release of held pieces by keyframes (the old way) | one frame late in about 4 bakes out of 10 |
+| `RBD Connected Faces`, Mode Faces | glass 66 pieces 0.03 s; concrete 300 pieces with Detail (27k faces) 0.3 s; 1000 pieces 0.3 to 0.6 s; 2000 pieces 0.9 to 1.1 s. Runs upstream of the solver: not per frame after a bake |
+| `RBD Connected Faces`, inside faces paired at `Max Pairing Distance` 1 mm / 2 mm | concrete 60 pieces: 431 / 432 of 432 (one corner at a T-junction is 1.01 mm from its partner); glass, concrete 300 and 200 with Detail 0.02 / 0.05, wood with Detail: all at both |
+| `RBD Disconnected Faces`, glass 66 pieces, per frame | at most 36 ms including the frame change; faces apart at frame 60: 248 of 358 |
+| `Distance Threshold` 0 / 2 mm / 2 cm / 100 m, glass at frame 60 | 358 / 248 / 230 / 0 faces apart. At 2 mm, 4 faces come apart and close again over 60 frames (glued pieces moving a little) |
 
 Unity 6000.0 (URP, linear colour, Direct3D 11), a 40-piece, 48-frame export, 300 vertices compared with Blender:
 
@@ -514,3 +577,13 @@ Unity 6000.0 (URP, linear colour, Direct3D 11), a 40-piece, 48-frame export, 300
 - Only the Wind and Force field types were measured; the others go through the same path untested.
 - Unity was checked on one version and one render pipeline (URP); Unreal was not checked.
 - No fracturing during the simulation, no chipping.
+- `RBD Disconnected Faces` changes the mesh per frame only in the viewport and in Alembic. FBX and VAT export
+  the frozen pieces; there `Merge Unbroken Pieces` removes the cut faces that never open, but a face cannot
+  appear at the frame its crack opens.
+- Mode `Faces` pairs a face with one piece only. A face that lies against two pieces stays unpaired (always
+  visible); `Face Corners` pairs it.
+- The middle of a face is checked at one point, its centre: an opening off the centre is not seen. A concave
+  face whose centre lies off the face (an L shape) is not paired.
+- Alembic export writes no face sets (`face_sets` is off in `export.export_alembic`): read back, every face has
+  the same material. With face sets on and the file read back in Blender, faces that appear after the first
+  frame (cut faces shown by Disconnected Faces) all get a material of the first frame. Measured on `04_glass`.

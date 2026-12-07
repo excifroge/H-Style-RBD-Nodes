@@ -54,7 +54,9 @@ SHOTS = [
     ("constraint_properties", "constraint_properties", {}),
     ("cluster", "cluster", {}),
     ("exploded_view", "exploded_view", {}),
+    ("connected_faces", "connected_faces", {}),
     ("bullet_solver", "bullet_solver", {}),
+    ("disconnected_faces", "disconnected_faces", {}),
 ]
 state = {"k": 0, "tree": None, "node": None, "canvas": None, "tiles": 0}
 

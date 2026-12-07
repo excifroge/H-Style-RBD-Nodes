@@ -52,7 +52,9 @@ See below for details of each node.
     - [RBD Constraint Properties](#rbd-constraint-properties)
     - [RBD Cluster](#rbd-cluster)
     - [RBD Exploded View](#rbd-exploded-view)
+    - [RBD Connected Faces](#rbd-connected-faces)
     - [RBD Bullet Solver](#rbd-bullet-solver)
+    - [RBD Disconnected Faces](#rbd-disconnected-faces)
 - [Attributes](#attributes)
 - [Initial Velocity and Force Fields](#initial-velocity-and-force-fields)
 - [Simulate Multiple Objects Together](#simulate-multiple-objects-together)
@@ -147,7 +149,7 @@ After baking, you can:
 If baking fails, no data is changed and the previous bake remains usable.
 
 ## Nodes
-There are 9 RBD nodes, described below in data-flow order.
+There are 11 RBD nodes, described below in data-flow order.
 
 #### Three Geometry Streams
 Following H-Style, each node passes three geometry streams to the next.
@@ -692,6 +694,58 @@ How far the pieces are pushed apart.
 
 To view constraints, `Ctrl+Shift+LMB`-click any RBD node's **Constraint Geometry** output in the node editor to connect it to a Viewer node.
 
+#### RBD Connected Faces
+Pairs cut faces before simulation: records which piece each cut face touches and its distance to that piece. This node does not change the geometry. Use it with [RBD Disconnected Faces](#rbd-disconnected-faces), placed after the solver. Corresponds to the node of the same name in H-Style.
+
+With transparent materials such as glass or ice, interior cut faces are visible even before the pieces separate. These two nodes show only cut faces that have separated, so unbroken areas look intact.
+
+<p align="center">
+  <img width="90%" src="Docs/Images/connected_faces.gif" alt="RBD Connected Faces / RBD Disconnected Faces"><br>
+  <font color="grey">Left: without these two nodes. Right: RBD Disconnected Faces set to Delete Connected</font>
+</p>
+
+<p align="center">
+  <img width="35%" src="Docs/Images/Nodes/connected_faces.png" alt="RBD Connected Faces"><br>
+  <font color="grey">RBD Connected Faces</font>
+</p>
+
+Connect after the fracture node (or `RBD Assemble`) and before `RBD Bullet Solver`. It must also come before any node that changes the pieces' positions relative to each other, such as `RBD Exploded View`: pairing uses the shape recorded at fracture time. Constraint Geometry and Proxy Geometry pass through unchanged.
+
+<table width="100%">
+<thead>
+<tr><td colspan="3"><b>Input</b></td><td><b>Description</b></td></tr>
+</thead>
+<tbody>
+<tr><td colspan="3"><b>Selection</b></td><td>
+The faces to pair.
+</td></tr>
+<tr><td colspan="3"><b>Inside Faces Only</b></td><td>
+Only processes faces created by fracturing (the <code>inside</code> attribute), on both sides of each pair. Enabled by default.<br>
+Disable for separately modeled pieces with touching faces (<code>RBD Assemble</code>), which have no inside faces.
+</td></tr>
+<tr><td colspan="3"><b>Mode</b></td><td>
+
+<p>
+<ul>
+<li>Faces: the other piece nearest to the face center is the partner for the entire face (default)</li>
+<li>Face Corners: each corner finds its own partner; only one of these pieces needs to cover the face center. This also lets a face touching two pieces be hidden while both remain in place</li>
+</ul>
+</p>
+</td></tr>
+<tr><td colspan="3"><b>Advanced</b></td><td>
+Parameter group, collapsed by default.
+</td></tr>
+<tr><td></td><td colspan="2"><b>Max Pairing Distance</b></td><td>
+A face is paired only if, at rest, all its corners are within this distance of their partners and at least one partner is within this distance of the face center. The default is 0.002 (2 millimeters), in Blender units, measured in object space.<br>
+Increase for separately modeled pieces with small gaps between them.
+</td></tr>
+</tbody>
+</table>
+
+Pairing results are stored on face corners (see [Attributes](#attributes)). For cut faces with **Detail** enabled, pairing is checked on the flat shape before surface detail is added, so the two sides can pair even when their surface detail does not match exactly. Rest distances are still measured on the actual surfaces.
+
+If the object is already baked, re-bake after adding this node: the solver node plays back the pieces frozen at bake time.
+
 #### RBD Bullet Solver
 Simulates rigid bodies. Corresponds to the node of the same name in H-Style.
 
@@ -775,10 +829,50 @@ Shifts the baked motion in time, in frames.
 </tbody>
 </table>
 
+#### RBD Disconnected Faces
+Finds cut faces that have separated after simulation and marks or deletes them. Corresponds to the node of the same name in H-Style.
+
+<p align="center">
+  <img width="35%" src="Docs/Images/Nodes/disconnected_faces.png" alt="RBD Disconnected Faces"><br>
+  <font color="grey">RBD Disconnected Faces</font>
+</p>
+
+Connect after the Geometry output of `RBD Bullet Solver`; this node uses only the Geometry stream. If there is no `RBD Connected Faces` upstream, or any attribute it writes is missing, the node displays a warning and passes the geometry through unchanged.
+
+<table width="100%">
+<thead>
+<tr><td colspan="3"><b>Input</b></td><td><b>Description</b></td></tr>
+</thead>
+<tbody>
+<tr><td colspan="3"><b>Selection</b></td><td>
+The faces to check. Partners are always looked up in the entire geometry.
+</td></tr>
+<tr><td colspan="3"><b>Distance Threshold</b></td><td>
+A face is disconnected when any corner's distance to its partner increases by more than this amount from its rest distance, or when the distances from the face center to all partners that covered it at rest increase by more than this amount. The default is 0.002 (2 millimeters), in Blender units, measured in object space.<br>
+Glued pieces can move slightly relative to each other. If this value is too small, flickering cracks can appear in unbroken areas.
+</td></tr>
+<tr><td colspan="3"><b>Mode</b></td><td>
+
+<p>
+<ul>
+<li>Create Attribute: writes a Boolean attribute marking disconnected faces (default)</li>
+<li>Delete Connected: deletes faces that are still touching, so unbroken areas look intact. Use this for glass</li>
+<li>Delete Disconnected: deletes faces that have separated</li>
+</ul>
+</p>
+</td></tr>
+<tr><td colspan="3"><b>Disconnected Attribute</b></td><td>
+Name of the face attribute written by Create Attribute. The default is <code>disconnected</code>. True for faces that were paired and have now separated.
+</td></tr>
+</tbody>
+</table>
+
+Only faces with all corners paired are checked. Unpaired faces (exterior faces when **Inside Faces Only** is enabled, or geometry added after `RBD Connected Faces` without pairing attributes) are always kept, with the attribute set to false. Unlike H-Style, unpaired faces are not considered disconnected, so Delete Disconnected does not delete them. If the partner piece is deleted entirely, the face is considered disconnected.
+
 ## Attributes
 RBD nodes pass data through the attributes below. Insert your own nodes to read or write them for controls not provided by the RBD nodes themselves.
 
-Attributes on the pieces are stored on the point domain and averaged per piece during simulation.
+Attributes on the pieces are stored on the point domain and averaged per piece during simulation. The pairing attributes written by `RBD Connected Faces` are stored on face corners and faces. They are not used in simulation, only by `RBD Disconnected Faces`.
 
 <table width="100%">
 <thead>
@@ -795,6 +889,12 @@ Attributes on the pieces are stored on the point domain and averaged per piece d
 <tr><td><code>activate_time</code></td><td>Float / Point</td><td>Configure</td><td>Seconds after the start frame when control is handed over to the solver</td></tr>
 <tr><td><code>density</code>, <code>friction</code>, <code>bounce</code></td><td>Float / Point</td><td>Configure</td><td>A negative value means unset; uses the solver node's value</td></tr>
 <tr><td><code>cluster</code></td><td>Integer / Point</td><td>Cluster</td><td>Cluster ID</td></tr>
+<tr><td><code>rbd_connected</code></td><td>Boolean / Face Corner</td><td>Connected Faces</td><td>The face touches another piece at rest</td></tr>
+<tr><td><code>rbd_connected_piece</code></td><td>Integer / Face Corner</td><td>Connected Faces</td><td>The piece this corner touches; -1 when unpaired</td></tr>
+<tr><td><code>rbd_connected_dist</code></td><td>Float / Face Corner</td><td>Connected Faces</td><td>Distance from this corner to that piece's surface at rest</td></tr>
+<tr><td><code>rbd_connected_centre</code></td><td>Float / Face Corner</td><td>Connected Faces</td><td>Distance from the face center to that piece at rest; -1 if that piece does not cover the face center or the face is unpaired</td></tr>
+<tr><td><code>rbd_connected_target</code></td><td>Integer / Face</td><td>Connected Faces</td><td><code>piece_id</code> + 1 on faces that can be partners; 0 elsewhere. Geometry added later has 0 and is not treated as a piece</td></tr>
+<tr><td><code>disconnected</code></td><td>Boolean / Face</td><td>Disconnected Faces</td><td>Faces that were paired and have now separated. The name can be changed on the node</td></tr>
 <tr><td colspan="4"><b>Constraint Geometry</b></td></tr>
 <tr><td><code>piece_id</code></td><td>Integer / Point</td><td>Material Fracture, Constraints From Rules</td><td>The piece connected to this end of the edge</td></tr>
 <tr><td><code>strength</code></td><td>Float / Edge</td><td>Material Fracture, Constraints From Rules, Constraint Properties, Cluster</td><td>Bond breaking threshold</td></tr>
@@ -859,6 +959,8 @@ After baking, use the three export buttons at the bottom of the Sidebar.
 </table>
 
 FBX and VAT export the raw baked result, unaffected by **Time Scale** or **Frame Offset**. Alembic exports the result shown in the viewport.
+
+Therefore, the per-frame face deletion by `RBD Disconnected Faces` can only be exported through Alembic. FBX and VAT do not hide cut faces per frame. With **Merge Unbroken Pieces** enabled, cut faces between pieces merged into one are removed if their corners match completely.
 
 FBX and VAT export options are listed below.
 
@@ -978,7 +1080,7 @@ The `Examples` folder contains 7 baked examples. Open one, select the fractured 
 <tr><td><code>01_wall_smash</code></td><td>A ball smashing through a wall</td><td>Material Fracture → Cluster → Configure (+ Select) → Bullet Solver</td></tr>
 <tr><td><code>02_ground_crack</code></td><td>Ground cracking</td><td>Material Fracture (Cut Through) → Configure (Set Initial Velocity + Set Activation) → Bullet Solver</td></tr>
 <tr><td><code>03_explosion</code></td><td>Explosion</td><td>Material Fracture → Configure (Set Initial Velocity) → Bullet Solver</td></tr>
-<tr><td><code>04_glass</code></td><td>Glass pierced by an impact</td><td>Material Fracture (Glass) → Configure (+ Select) → Bullet Solver</td></tr>
+<tr><td><code>04_glass</code></td><td>Glass pierced by an impact</td><td>Material Fracture (Glass) → Connected Faces → Configure (+ Select) → Bullet Solver → Disconnected Faces (Delete Connected)</td></tr>
 <tr><td><code>05_wood_post</code></td><td>A wooden post broken by an impact</td><td>Material Fracture (Wood) → Cluster → Configure (+ Select) → Bullet Solver</td></tr>
 <tr><td><code>06_brick_wall</code></td><td>A wall built from existing bricks</td><td>Assemble → Constraints From Rules → Configure (+ two Select nodes) → Bullet Solver</td></tr>
 <tr><td><code>07_explosion_wind</code></td><td>An explosion in the wind</td><td>Material Fracture → Configure (Set Initial Velocity) → Bullet Solver, plus wind and turbulence force fields</td></tr>
@@ -1015,6 +1117,10 @@ These examples are generated by `Examples/make_examples.py`.
 * With **Detail** enabled, vertices along the seam between cut faces and exterior surfaces coincide but are not welded
 * Each piece becomes a Blender object during simulation. 500 pieces is comfortable; 2000 or more is noticeably slower
 * Fracture events are exported only with VAT
+* Per-frame face deletion by `RBD Disconnected Faces` can only be exported through Alembic
+* In Faces mode, `RBD Connected Faces` only considers the piece nearest to the face center. Use Face Corners for faces touching two pieces
+* Openings in the middle of a face are checked only at the face center; openings away from the center are not detected. A concave face's center may lie outside the face, leaving it unpaired and always visible
+* Alembic export does not write material groups (face sets); all faces have the same material after import
 * Scene unit scales other than 1 are ignored; one Blender unit is always treated as 1 meter
 * Export overwrites files with the same name
 

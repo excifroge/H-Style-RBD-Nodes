@@ -284,8 +284,27 @@ if want("03_explosion"):
     put(configure, {"Set Initial Velocity": True, "Velocity Type": "Radial", "Origin": (0.0, 0.0, 0.7), "Speed": 9.0, "Up Bias": 0.25})
     finish("03_explosion", crate, (0, 0, 1.6), 15.0, stills=(1, 6, 16, 96))
 
-# 4. a glass pane shot through
-#    RBD Material Fracture (Glass) -> RBD Configure (bottom edge: not active) -> RBD Bullet Solver
+def glass(m):
+    """Make `m` clear glass for Cycles and EEVEE (the preview sheet, in Workbench, keeps its colour)."""
+    m.use_nodes = True
+    bsdf = m.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = (*m.diffuse_color[:3], 1.0)
+    bsdf.inputs["Transmission Weight"].default_value = 1.0
+    bsdf.inputs["Roughness"].default_value = 0.02
+    bsdf.inputs["IOR"].default_value = 1.5
+    return m
+
+
+def after(tree, node, last):
+    """Put `node` between `last` and the Group Output (its Geometry only)."""
+    out = next(n for n in tree.nodes if n.bl_idname == "NodeGroupOutput")
+    tree.links.new(last.outputs["Geometry"], node.inputs["Geometry"])
+    tree.links.new(node.outputs["Geometry"], out.inputs[0])
+
+
+# 4. a glass pane shot through. Clear glass shows its inside: the cut faces are hidden until they come apart
+#    RBD Material Fracture (Glass) -> RBD Connected Faces -> RBD Configure (bottom edge: not active) -> RBD Bullet Solver
+#    -> RBD Disconnected Faces (Delete Connected)
 if want("04_glass"):
     start(96)
     pane = box("Glass", (3.0, 0.05, 2.0), (0.0, 0.0, 1.0))
@@ -293,10 +312,17 @@ if want("04_glass"):
     fracture, solver = rbd(tree, "RBD Material Fracture"), rbd(tree, "RBD Bullet Solver")
     put(fracture, {"Material Type": "Glass", "Impact Point": (0.3, 0.0, 1.2), "Radial Crack Number": 16, "Concentric Crack Number": 6,
                    "Impact Spread": 2.2, "Primary Strength": 0.1, "Strength Variance": 0.6, **inside(pane, (0.75, 0.9, 0.92))})
+    for m in pane.data.materials[:] + [fracture.inputs["Inside Material"].default_value]:
+        glass(m)
     configure = add(tree, "configure")
     insert(tree, configure, solver)
     put(configure, {"Set Active": True, "Active": False})
     select(tree, configure, {"Type": "Below Height", "Height": 0.05})
+    connected = add(tree, "connected_faces")
+    insert(tree, connected, configure)
+    disconnected = add(tree, "disconnected_faces")
+    after(tree, disconnected, solver)
+    put(disconnected, {"Mode": "Delete Connected"})
     put(solver, {"Start Asleep": True, "Collision Objects": collider_ball(0.22, (0.3, -6, 1.2), (0.3, 6, 1.2), (1, 16))})
     finish("04_glass", pane, (0, 0, 1.0), 6.5, direction=(0.6, -1.3, 0.35), stills=(1, 10, 20, 96))
 

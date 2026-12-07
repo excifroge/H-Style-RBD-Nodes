@@ -52,7 +52,9 @@ Concrete / Glass / Wood の 3 種類の破砕パターン、既存パーツを�
     - [RBD Constraint Properties](#rbd-constraint-properties)
     - [RBD Cluster](#rbd-cluster)
     - [RBD Exploded View](#rbd-exploded-view)
+    - [RBD Connected Faces](#rbd-connected-faces)
     - [RBD Bullet Solver](#rbd-bullet-solver)
+    - [RBD Disconnected Faces](#rbd-disconnected-faces)
 - [属性](#属性)
 - [初速度とフォースフィールド](#初速度とフォースフィールド)
 - [複数オブジェクトの同時シミュレーション](#複数オブジェクトの同時シミュレーション)
@@ -147,7 +149,7 @@ Bullet はジオメトリノードの評価中には実行できないため、`
 ベイクに失敗してもデータは変更されず、以前のベイク結果を引き続き使用できます。
 
 ## ノード
-RBD ノードは全部で 9 個あります。以下ではデータの流れる順に説明します。
+RBD ノードは全部で 11 個あります。以下ではデータの流れる順に説明します。
 
 #### 3 系統のジオメトリデータ
 H-Style に従い、各ノード間で 3 系統のジオメトリデータを渡します。
@@ -692,6 +694,58 @@ UV マップ、内部面の UV スケール。切断面にボックス投影の 
 
 コンストレイントを表示するには、ノードエディターで任意の RBD ノードの **Constraint Geometry** 出力を `Ctrl+Shift+LMB` でクリックし、Viewer ノードに接続します。
 
+#### RBD Connected Faces
+シミュレーション前に切断面をペアリングし、各面がどの破片に接しているか、その破片までの距離を記録します。ジオメトリは変更せず、ソルバーの後に置く [RBD Disconnected Faces](#rbd-disconnected-faces) と組み合わせて使います。H-Style の同名ノードに対応します。
+
+ガラスや氷などの透明なマテリアルでは、破片が分離する前から内部の切断面が見えてしまいます。この 2 つのノードを使うと、分離した切断面だけを表示し、壊れていない部分を一体の形に見せられます。
+
+<p align="center">
+  <img width="90%" src="Docs/Images/connected_faces.gif" alt="RBD Connected Faces / RBD Disconnected Faces"><br>
+  <font color="grey">左：この 2 つのノードを使わない場合。右：RBD Disconnected Faces を Delete Connected に設定した場合</font>
+</p>
+
+<p align="center">
+  <img width="35%" src="Docs/Images/Nodes/connected_faces.png" alt="RBD Connected Faces"><br>
+  <font color="grey">RBD Connected Faces</font>
+</p>
+
+破砕ノード（または `RBD Assemble`）の後、`RBD Bullet Solver` の前に接続します。ペアリングには破砕時に記録した形状を使うため、`RBD Exploded View` など、破片同士の相対位置を変えるノードよりも前に置いてください。Constraint Geometry と Proxy Geometry はそのまま渡します。
+
+<table width="100%">
+<thead>
+<tr><td colspan="3"><b>入力</b></td><td><b>説明</b></td></tr>
+</thead>
+<tbody>
+<tr><td colspan="3"><b>Selection</b></td><td>
+選択。ペアリングする面です。
+</td></tr>
+<tr><td colspan="3"><b>Inside Faces Only</b></td><td>
+内部面のみ。破砕で生成された面（<code>inside</code> 属性）のみを処理します。ペアの両側に適用され、デフォルトで有効です。<br>
+個別にモデリングされ、互いに接している破片（<code>RBD Assemble</code>）には内部面がないため、無効にしてください。
+</td></tr>
+<tr><td colspan="3"><b>Mode</b></td><td>
+モード。
+<p>
+<ul>
+<li>Faces（面）: 面の中心に最も近い別の破片を、面全体のペアの相手にします（デフォルト）</li>
+<li>Face Corners（面コーナー）: コーナーごとにペアの相手を探します。面の中心はいずれか 1 つの相手に覆われていれば十分です。2 つの破片に接する面も、両方が動いていない間は非表示にできます</li>
+</ul>
+</p>
+</td></tr>
+<tr><td colspan="3"><b>Advanced</b></td><td>
+詳細設定。デフォルトで折りたたまれているパラメータグループです。
+</td></tr>
+<tr><td></td><td colspan="2"><b>Max Pairing Distance</b></td><td>
+最大ペアリング距離。静止時に、面のすべてのコーナーからそれぞれの相手までの距離と、面の中心から少なくとも 1 つの相手までの距離がこの値以下の場合にのみ、面をペアリングします。デフォルト値は 0.002（2 ミリメートル）で、Blender 単位を使い、オブジェクト空間で測定します。<br>
+個別にモデリングされた破片の間に小さな隙間がある場合は、値を大きくしてください。
+</td></tr>
+</tbody>
+</table>
+
+ペアリング結果は面コーナーに保存されます（[属性](#属性)を参照）。**Detail** が有効な切断面では、凹凸を加える前の平らな形状でペアリングを判定するため、両側の凹凸が完全に一致していなくてもペアリングできます。静止時の距離は、実際の表面で測定します。
+
+ベイク済みのオブジェクトにこのノードを追加した場合は、再ベイクが必要です。ソルバーノードは、ベイク時点で固定された破片を再生するためです。
+
 #### RBD Bullet Solver
 リジッドボディのシミュレーションを行います。H-Style の同名ノードに対応します。
 
@@ -775,10 +829,50 @@ Bullet のサブステップ数。1 フレームあたりのシミュレーシ�
 </tbody>
 </table>
 
+#### RBD Disconnected Faces
+シミュレーション後に分離した切断面を見つけ、属性を付けるか削除します。H-Style の同名ノードに対応します。
+
+<p align="center">
+  <img width="35%" src="Docs/Images/Nodes/disconnected_faces.png" alt="RBD Disconnected Faces"><br>
+  <font color="grey">RBD Disconnected Faces</font>
+</p>
+
+`RBD Bullet Solver` の Geometry 出力の後に接続します。使うデータは Geometry の 1 系統のみです。上流に `RBD Connected Faces` がない場合や、そのノードが書き込む属性が 1 つでも欠けている場合は、ノードに警告が表示され、ジオメトリはそのまま出力されます。
+
+<table width="100%">
+<thead>
+<tr><td colspan="3"><b>入力</b></td><td><b>説明</b></td></tr>
+</thead>
+<tbody>
+<tr><td colspan="3"><b>Selection</b></td><td>
+選択。判定する面です。ペアの相手は常にジオメトリ全体から探します。
+</td></tr>
+<tr><td colspan="3"><b>Distance Threshold</b></td><td>
+距離のしきい値。いずれかのコーナーからペアの相手までの距離が静止時よりこの値を超えて増えた場合、または静止時に面の中心を覆っていた相手すべてについて、面の中心からの距離がこの値を超えて増えた場合に、面が分離したと判定します。デフォルト値は 0.002（2 ミリメートル）で、Blender 単位を使い、オブジェクト空間で測定します。<br>
+接着された破片同士にもわずかな相対移動があります。値が小さすぎると、壊れていない箇所で亀裂がちらつきます。
+</td></tr>
+<tr><td colspan="3"><b>Mode</b></td><td>
+モード。
+<p>
+<ul>
+<li>Create Attribute（属性を作成）: 分離した面を示すブーリアン属性を書き込みます（デフォルト）</li>
+<li>Delete Connected（接している面を削除）: まだ接している面を削除し、壊れていない部分を一体の形に見せます。ガラスにはこのモードを使ってください</li>
+<li>Delete Disconnected（分離した面を削除）: 分離した面を削除します</li>
+</ul>
+</p>
+</td></tr>
+<tr><td colspan="3"><b>Disconnected Attribute</b></td><td>
+分離属性。Create Attribute で書き込む面属性の名前です。デフォルトは <code>disconnected</code> で、ペアリング済みで、現在は分離している面が真になります。
+</td></tr>
+</tbody>
+</table>
+
+すべてのコーナーがペアリングされた面のみを判定します。ペアリングされていない面（**Inside Faces Only** が有効な場合の外側の面や、`RBD Connected Faces` の後に追加され、ペアリング属性を持たないジオメトリ）は常に残り、属性は偽になります。H-Style と異なり、ペアリングされていない面は分離した面とは扱わないため、Delete Disconnected でも削除されません。ペアの相手の破片が丸ごと削除された場合は、分離したと判定します。
+
 ## 属性
 RBD ノードは、以下の属性を使ってデータを渡します。途中に独自のノードを挿入して属性を読み書きすることで、RBD ノード自体にはない制御を追加できます。
 
-破片上の属性はポイントドメインにあり、シミュレーション時には破片ごとに平均値を使います。
+破片上の属性はポイントドメインにあり、シミュレーション時には破片ごとに平均値を使います。`RBD Connected Faces` が書き込むペアリング属性は面コーナーと面に保存され、シミュレーションには使われず、`RBD Disconnected Faces` のみが使います。
 
 <table width="100%">
 <thead>
@@ -795,6 +889,12 @@ RBD ノードは、以下の属性を使ってデータを渡します。途中�
 <tr><td><code>activate_time</code></td><td>浮動小数点 / ポイント</td><td>Configure</td><td>開始フレームからソルバーに制御を渡すまでの秒数</td></tr>
 <tr><td><code>density</code>、<code>friction</code>、<code>bounce</code></td><td>浮動小数点 / ポイント</td><td>Configure</td><td>負の値は未設定を意味し、ソルバーノードの値を使います</td></tr>
 <tr><td><code>cluster</code></td><td>整数 / ポイント</td><td>Cluster</td><td>クラスタの ID</td></tr>
+<tr><td><code>rbd_connected</code></td><td>ブーリアン / 面コーナー</td><td>Connected Faces</td><td>静止時にこの面が別の破片に接しているかどうか</td></tr>
+<tr><td><code>rbd_connected_piece</code></td><td>整数 / 面コーナー</td><td>Connected Faces</td><td>このコーナーが接する破片。ペアリングされていない場合は -1</td></tr>
+<tr><td><code>rbd_connected_dist</code></td><td>浮動小数点 / 面コーナー</td><td>Connected Faces</td><td>静止時の、このコーナーから相手の破片の表面までの距離</td></tr>
+<tr><td><code>rbd_connected_centre</code></td><td>浮動小数点 / 面コーナー</td><td>Connected Faces</td><td>静止時の、面の中心から相手の破片までの距離。その破片が面の中心を覆っていない場合や、面がペアリングされていない場合は -1</td></tr>
+<tr><td><code>rbd_connected_target</code></td><td>整数 / 面</td><td>Connected Faces</td><td>ペアの相手になれる面は <code>piece_id</code> + 1、それ以外は 0。後から追加されたジオメトリは 0 になり、破片として扱われません</td></tr>
+<tr><td><code>disconnected</code></td><td>ブーリアン / 面</td><td>Disconnected Faces</td><td>ペアリング済みで、現在は分離している面。名前はノード上で変更できます</td></tr>
 <tr><td colspan="4"><b>Constraint Geometry</b></td></tr>
 <tr><td><code>piece_id</code></td><td>整数 / ポイント</td><td>Material Fracture、Constraints From Rules</td><td>辺のこの端に接続されている破片</td></tr>
 <tr><td><code>strength</code></td><td>浮動小数点 / 辺</td><td>Material Fracture、Constraints From Rules、Constraint Properties、Cluster</td><td>接着コンストレイントの破断しきい値</td></tr>
@@ -859,6 +959,8 @@ RBD ノードは、以下の属性を使ってデータを渡します。途中�
 </table>
 
 FBX と VAT は、**Time Scale** や **Frame Offset** の影響を受けない元のベイク結果をエクスポートします。Alembic は、ビューポートに表示されている結果をエクスポートします。
+
+そのため、`RBD Disconnected Faces` によるフレームごとの面の削除は、Alembic でのみエクスポートできます。FBX と VAT はフレームごとに切断面を非表示にしません。**Merge Unbroken Pieces** が有効な場合は、1 つに結合された破片同士の間にある、コーナーが完全に一致する切断面を削除します。
 
 FBX と VAT のエクスポート設定は以下のとおりです。
 
@@ -978,7 +1080,7 @@ VAT の `.json` には破断イベントも記録されます。各隣接破片�
 <tr><td><code>01_wall_smash</code></td><td>球が壁を突き破る</td><td>Material Fracture → Cluster → Configure（+ Select）→ Bullet Solver</td></tr>
 <tr><td><code>02_ground_crack</code></td><td>地割れ</td><td>Material Fracture（Cut Through）→ Configure（Set Initial Velocity + Set Activation）→ Bullet Solver</td></tr>
 <tr><td><code>03_explosion</code></td><td>爆発</td><td>Material Fracture → Configure（Set Initial Velocity）→ Bullet Solver</td></tr>
-<tr><td><code>04_glass</code></td><td>衝撃で突き破られるガラス</td><td>Material Fracture（Glass）→ Configure（+ Select）→ Bullet Solver</td></tr>
+<tr><td><code>04_glass</code></td><td>衝撃で突き破られるガラス</td><td>Material Fracture（Glass）→ Connected Faces → Configure（+ Select）→ Bullet Solver → Disconnected Faces（Delete Connected）</td></tr>
 <tr><td><code>05_wood_post</code></td><td>衝突で折れる木の柱</td><td>Material Fracture（Wood）→ Cluster → Configure（+ Select）→ Bullet Solver</td></tr>
 <tr><td><code>06_brick_wall</code></td><td>既存のレンガで構成された壁</td><td>Assemble → Constraints From Rules → Configure（+ 2 つの Select）→ Bullet Solver</td></tr>
 <tr><td><code>07_explosion_wind</code></td><td>風の中での爆発</td><td>Material Fracture → Configure（Set Initial Velocity）→ Bullet Solver、および風と乱流の 2 つのフォースフィールド</td></tr>
@@ -1015,6 +1117,10 @@ VAT の `.json` には破断イベントも記録されます。各隣接破片�
 * **Detail** を有効にすると、切断面と外側の表面の境界では頂点位置が一致しますが、頂点は結合されていません
 * シミュレーション中は、各破片が 1 つの Blender オブジェクトになります。500 個程度は問題ありませんが、2000 個以上では明らかに遅くなります
 * 破断イベントは VAT とともにのみエクスポートされます
+* `RBD Disconnected Faces` によるフレームごとの面の削除は、Alembic でのみエクスポートできます
+* `RBD Connected Faces` の Faces モードは、面の中心に最も近い破片のみを対象にします。2 つの破片に接する面には Face Corners を使ってください
+* 面の途中にある開口部は、面の中心でのみ判定します。中心から外れた開口部は検出できません。凹形状の面では中心が面の外に位置することがあり、その場合はペアリングされず、常に表示されます
+* Alembic のエクスポートではマテリアルのグループ (face sets) を書き込まないため、インポート後はすべての面が同じマテリアルになります
 * シーンの単位スケールが 1 以外でも考慮されず、Blender の 1 単位を常に 1 メートルとして扱います
 * エクスポート時は同名のファイルを上書きします
 

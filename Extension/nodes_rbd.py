@@ -631,6 +631,283 @@ def build_select():
     return b.finish()
 
 
+# ====================================================================== hiding the cut faces that still touch
+KIND_CONNECTED_FACES = "connected_faces"
+KIND_DISCONNECTED_FACES = "disconnected_faces"
+CONNECTED_FACES = "RBD Connected Faces"
+DISCONNECTED_FACES = "RBD Disconnected Faces"
+CONNECTED_FACES_VERSION = 1
+DISCONNECTED_FACES_VERSION = 1
+# Written by RBD Connected Faces, read by RBD Disconnected Faces.
+# On every face corner: a flag of its own says which corners are paired (Join Geometry fills a missing integer
+# with 0, which is a valid piece number), the piece the corner touches, and two distances at rest.
+ATTR_CONNECTED = "rbd_connected"              # bool, face corner: the face of this corner touches another piece at rest
+ATTR_CONNECTED_PIECE = "rbd_connected_piece"  # int, face corner: the piece this corner touches (-1: not paired)
+ATTR_CONNECTED_DIST = "rbd_connected_dist"    # float, face corner: its distance to that piece's surface at rest
+ATTR_CONNECTED_CENTRE = "rbd_connected_centre"  # float, face corner: the face centre's distance to that piece at
+#                                                 rest, -1 when that piece does not cover the centre
+# On every face: piece_id + 1 on the faces that may be a partner, 0 on the others. Partners are looked up by
+# this number, never by piece_id: geometry joined in later has 0 here and cannot pose as a piece.
+ATTR_CONNECTED_TARGET = "rbd_connected_target"
+FACE_MODES = ("Faces", "Face Corners")
+DISCONNECT_MODES = ("Create Attribute", "Delete Connected", "Delete Disconnected")
+
+
+def _on_domain(b, domain, data_type, value):
+    return b.node("GeometryNodeFieldOnDomain", {"Value": value}, domain=domain, data_type=data_type).o
+
+
+def _on_faces(b, data_type, value):
+    """`value` evaluated per face. Read on the corners, every corner of a face gets its face's value."""
+    return _on_domain(b, "FACE", data_type, value)
+
+
+def _all_corners(b, value):
+    """True on a face whose corners are all true (and on its corners): the face has no false corner.
+    `value` is evaluated on the corners: evaluated per face, a position would be the face's centre and a piece
+    number the average of its corners' numbers. Counted, not averaged, so a face with many corners is exact."""
+    face = b.node("GeometryNodeFaceOfCorner", {"Corner Index": b.node("GeometryNodeInputIndex").o})["Face Index"]
+    false = b.node("GeometryNodeAccumulateField", {"Value": b.switch("INT", value, 1, 0), "Group ID": face},
+                   data_type="INT", domain="CORNER")["Total"]
+    return b.cmp("EQUAL", _on_faces(b, "INT", _on_domain(b, "CORNER", "INT", false)), 0, "INT")
+
+
+def _any_corner(b, value):
+    return b.bmath("NOT", _all_corners(b, b.bmath("NOT", value)))
+
+
+def _distance_to_piece(b, mesh, piece, where):
+    """(distance from `where` to the surface of piece number `piece` of `mesh`, whether that piece is there).
+    Only the faces RBD Connected Faces marked as possible partners are searched, by their own piece number."""
+    target = b.node("FunctionNodeIntegerMath", {0: b.named(ATTR_CONNECTED_TARGET, "INT"), 1: 1}, operation="SUBTRACT").o
+    s = b.node("GeometryNodeSampleNearestSurface",
+               {"Mesh": mesh, "Value": b.pos(), "Group ID": target, "Sample Position": where, "Sample Group ID": piece},
+               data_type="FLOAT_VECTOR")
+    return b.vmath("DISTANCE", s["Value"], where), s["Is Valid"]
+
+
+def _within(b, distance, limit):
+    """distance <= limit, with room for float rounding. The room grows with the size of the coordinates at that
+    point only (geometry far away must not widen the limit near by), and is at most a tenth of the limit (far
+    from the object's origin, the rounding must not widen it either: 5 km out it would be 5 mm)."""
+    slack = b.math("MINIMUM", b.math("MULTIPLY", b.math("ADD", b.vmath("LENGTH", b.pos()), 1.0), 1e-6),
+                   b.math("ADD", b.math("MULTIPLY", limit, 0.1), 1e-6))
+    return b.cmp("LESS_EQUAL", distance, b.math("ADD", limit, slack))
+
+
+def _single(b, name):
+    """Make the input `name` a single value: a menu that only ever switches whole geometries must not be a field."""
+    item = next(it for it in b.tree.interface.items_tree if it.item_type == "SOCKET" and it.name == name)
+    if hasattr(item, "structure_type"):
+        item.structure_type = "SINGLE"
+
+
+def _warn(b, show, message):
+    """A warning on the node while `show` is true. Returns `show`, which must be used for the warning to appear."""
+    return b.node("GeometryNodeWarning", {"Show": show, "Message": message}, warning_type="WARNING")["Show"]
+
+
+def _lacks(b, geo, name, data_type, domain):
+    """True when the mesh `geo` has faces but no attribute `name`: one value for the whole geometry (Exists on
+    its own is a field and cannot switch a warning)."""
+    exists = b.node("GeometryNodeInputNamedAttribute", {"Name": name}, data_type=data_type)["Exists"]
+    seen = b.node("GeometryNodeAttributeStatistic", {"Geometry": geo, "Attribute": b.switch("FLOAT", exists, 0.0, 1.0)},
+                  data_type="FLOAT", domain=domain)["Max"]
+    faces = b.node("GeometryNodeAttributeDomainSize", {"Geometry": geo}, component="MESH")["Face Count"]
+    return b.bmath("AND", b.cmp("GREATER_THAN", faces, 0, "INT"), b.cmp("LESS_THAN", seen, 0.5))
+
+
+def _nearest_other_piece(b, geo, start, wanted):
+    """`geo` with two face corner attributes: rbd_cf_p, the nearest piece other than the corner's own, seen from
+    the position `start`, and rbd_cf_d, how far that is (only on the corners where `wanted` is true). Only the
+    faces marked in rbd_connected_target are candidates.
+
+    Sample Nearest Surface can search one group of faces, not "every group but mine". So the search is made
+    once per bit of the piece numbers: pieces whose bit differs from the corner's own piece are searched. Every
+    other piece differs in at least one bit and the own piece in none, so the nearest of those answers is the
+    nearest other piece: about ten searches for a thousand pieces, and nothing is guessed."""
+    piece = b.named(nodes_fracture.ATTR_PIECE, "INT")
+    top = b.node("GeometryNodeAttributeStatistic", {"Geometry": geo, "Attribute": piece}, data_type="FLOAT", domain="POINT")["Max"]
+    # (+1.5, not +1: a power of two may come out of the logarithm a hair low, and one bit too many is harmless)
+    bits = b.math("MAXIMUM", b.math("CEIL", b.math("LOGARITHM", b.math("ADD", top, 1.5), 2.0)), 1.0)
+    g = b.store(geo, "rbd_cf_s", "FLOAT_VECTOR", "CORNER", start)
+    g = b.store(g, "rbd_cf_w", "BOOLEAN", "CORNER", wanted)
+    g = b.store(g, "rbd_cf_d", "FLOAT", "CORNER", 1e30)
+    g = b.store(g, "rbd_cf_p", "INT", "CORNER", -1)
+
+    ri = b.tree.nodes.new("GeometryNodeRepeatInput")
+    ro = b.tree.nodes.new("GeometryNodeRepeatOutput")
+    ri.pair_with_output(ro)
+    b.link(bits, ri.inputs["Iterations"])
+    b.link(g, ri.inputs["Geometry"])
+    g = ri.outputs["Geometry"]
+
+    step = b.node("FunctionNodeIntegerMath", {0: 2, 1: ri.outputs["Iteration"]}, operation="POWER").o
+
+    def bit(value):
+        return b.node("FunctionNodeIntegerMath",
+                      {0: b.node("FunctionNodeIntegerMath", {0: value, 1: step}, operation="DIVIDE_FLOOR").o, 1: 2},
+                      operation="FLOORED_MODULO").o
+    target = b.named(ATTR_CONNECTED_TARGET, "INT")
+    # faces that may not be a partner are put in a group (-1) that is never searched
+    group = b.switch("INT", b.cmp("GREATER_THAN", target, 0, "INT"), -1,
+                     bit(b.node("FunctionNodeIntegerMath", {0: target, 1: 1}, operation="SUBTRACT").o))
+    where = b.named("rbd_cf_s", "FLOAT_VECTOR")
+    other = b.node("FunctionNodeIntegerMath", {0: 1, 1: bit(piece)}, operation="SUBTRACT").o
+
+    def sample(data_type, value):
+        return b.node("GeometryNodeSampleNearestSurface",
+                      {"Mesh": g, "Value": value, "Group ID": group, "Sample Position": where, "Sample Group ID": other},
+                      data_type=data_type)
+    at = sample("FLOAT_VECTOR", b.pos())
+    who = sample("INT", piece)["Value"]
+    d = b.vmath("DISTANCE", at["Value"], where)
+    nearer = b.bmath("AND", at["Is Valid"], b.cmp("LESS_THAN", d, b.named("rbd_cf_d", "FLOAT")))
+    mask = b.bmath("AND", nearer, b.named("rbd_cf_w", "BOOLEAN"))
+    # both answers are taken before either is written: a stored value would change what the other one reads
+    g, cap = b.capture(g, "CORNER", d=("FLOAT", d), who=("INT", who), mask=("BOOLEAN", mask))
+    g = b.store(g, "rbd_cf_d", "FLOAT", "CORNER", cap["d"], cap["mask"])
+    g = b.store(g, "rbd_cf_p", "INT", "CORNER", cap["who"], cap["mask"])
+    b.link(g, ro.inputs["Geometry"])
+    return ro.outputs["Geometry"]
+
+
+def build_connected_faces():
+    """Before the solver: every corner of a cut face remembers the piece it touches and how far from that piece's
+    surface it is. Nothing moves and nothing is deleted here; RBD Disconnected Faces, after the solver, compares."""
+    b = Builder(CONNECTED_FACES, KIND_CONNECTED_FACES, CONNECTED_FACES_VERSION, modifier=False)
+    geo, con, proxy = _streams(b)
+    selection = b.input("Selection", "bool", True, desc="The faces to pair")
+    inside_only = b.input("Inside Faces Only", "bool", True,
+                          desc="Only the faces made by the fracture (the inside attribute), on both sides of a pair. "
+                               "Off: every face, for pieces that were modelled apart and touch")
+    mode = b.menu("Mode", FACE_MODES, "Faces",
+                  desc="Faces: the nearest other piece to the centre of a face is its partner, for all its corners. "
+                       "Face Corners: every corner finds its own partner, so a face that touches two pieces "
+                       "can be hidden too, while both stay")
+    b.panel("Advanced", closed=True)
+    reach = b.input("Max Pairing Distance", "float", 0.002, min=0.0, subtype="DISTANCE",
+                    desc="A face is paired only if its corners and its centre are this close to their partner at "
+                         "rest (Blender units, in the object's own space). Raise it for pieces that were modelled "
+                         "with small gaps between them")
+    _single(b, "Max Pairing Distance")
+    piece = b.named(nodes_fracture.ATTR_PIECE, "INT")
+    lacks_piece = _lacks(b, geo, nodes_fracture.ATTR_PIECE, "INT", "POINT")
+    no_piece = _warn(b, lacks_piece, "No piece_id attribute: put this node after RBD Material Fracture or RBD Assemble")
+    no_inside = _warn(b, b.bmath("AND", b.bmath("AND", inside_only, b.bmath("NOT", lacks_piece)),
+                                 _lacks(b, geo, nodes_fracture.ATTR_INSIDE, "BOOLEAN", "FACE")),
+                      "No inside attribute: no face is marked as made by the fracture. Turn Inside Faces Only off")
+    usable = b.bmath("NOR", no_piece, no_inside)
+
+    eligible = _on_faces(b, "BOOLEAN", b.bmath("OR", b.bmath("NOT", inside_only), b.named(nodes_fracture.ATTR_INSIDE, "BOOLEAN")))
+    eligible = b.bmath("AND", eligible, usable)
+    g = b.store(geo, ATTR_CONNECTED_TARGET, "INT", "FACE",
+                b.switch("INT", eligible, 0, b.node("FunctionNodeIntegerMath", {0: piece, 1: 1}, operation="ADD").o))
+    # the selection is read here, on the faces as they are: below, positions are the flat ones
+    g = b.store(g, "rbd_cf_sel", "BOOLEAN", "FACE", b.bmath("AND", selection, eligible))
+    wanted = b.named("rbd_cf_sel", "BOOLEAN")
+
+    # Pairs are decided on the flat cut faces (rbd_rest, before the interior detail): there both sides of a cut
+    # lie on the same plane. Roughened, each side is its own subdivided copy of the noise, and the two are
+    # 1 to 2 mm apart in places (measured with Noise Amplitude 0.02). The rest distances are then measured
+    # on the real faces, so later only a change counts.
+    g = b.store(g, "rbd_cf_x", "FLOAT_VECTOR", "POINT", b.pos())
+    flat = b.set_pos(g, position=_or_position(b, nodes_fracture.ATTR_REST))
+    # where a partner is looked for: the centre of the face, or each corner moved a fifth of the way to the
+    # centre (exactly on its corner, a corner touches every piece that meets there)
+    centre = _on_faces(b, "FLOAT_VECTOR", b.pos())
+    near_corner = b.node("ShaderNodeMix", {"Factor": 0.2, "A": b.pos(), "B": centre}, data_type="VECTOR").o
+    searched = _nearest_other_piece(b, flat, mode("VECTOR", {"Faces": centre, "Face Corners": near_corner}), wanted)
+    partner = b.named("rbd_cf_p", "INT")
+    known = b.cmp("GREATER_EQUAL", partner, 0, "INT")
+
+    # A face is paired when all its corners touch their partner and its centre is covered by the partner of at
+    # least one corner: four corners resting on a frame do not make a face over an opening hidden. A face that
+    # is partly open already at rest is never hidden.
+    corner_d, corner_found = _distance_to_piece(b, searched, partner, b.pos())
+    centre_d, centre_found = _distance_to_piece(b, searched, partner, centre)
+    corner_ok = b.bmath("AND", b.bmath("AND", corner_found, known), _within(b, corner_d, reach))
+    covers = b.bmath("AND", b.bmath("AND", centre_found, known), _within(b, centre_d, reach))
+    paired = b.bmath("AND", b.named("rbd_cf_w", "BOOLEAN"), b.bmath("AND", _all_corners(b, corner_ok), _any_corner(b, covers)))
+    g, cap = b.capture(searched, "CORNER", paired=("BOOLEAN", paired), covers=("BOOLEAN", covers))
+
+    real = b.set_pos(g, position=b.named("rbd_cf_x", "FLOAT_VECTOR"))
+    rest_d = _distance_to_piece(b, real, partner, b.pos())[0]
+    rest_centre = _distance_to_piece(b, real, partner, _on_faces(b, "FLOAT_VECTOR", b.pos()))[0]
+    g, real_cap = b.capture(real, "CORNER", d=("FLOAT", rest_d), c=("FLOAT", rest_centre))
+    g = b.store(g, ATTR_CONNECTED, "BOOLEAN", "CORNER", cap["paired"])
+    g = b.store(g, ATTR_CONNECTED_PIECE, "INT", "CORNER", b.switch("INT", cap["paired"], -1, partner))
+    g = b.store(g, ATTR_CONNECTED_DIST, "FLOAT", "CORNER", b.switch("FLOAT", cap["paired"], 0.0, real_cap["d"]))
+    g = b.store(g, ATTR_CONNECTED_CENTRE, "FLOAT", "CORNER",
+                b.switch("FLOAT", b.bmath("AND", cap["paired"], cap["covers"]), -1.0, real_cap["c"]))
+    for temp in ("rbd_cf_s", "rbd_cf_w", "rbd_cf_d", "rbd_cf_p", "rbd_cf_x", "rbd_cf_sel"):
+        g = b.node("GeometryNodeRemoveAttribute", {"Geometry": g, "Name": temp}).o
+    _streams_out(b, g, con, proxy)
+    return b.finish()
+
+
+def build_disconnected_faces():
+    """After the solver: a paired face stays connected while none of its corners, nor its centre, has moved away
+    from the piece it touched at rest. Marks the faces that came apart, or hides the ones that did not (glass),
+    or the ones that did."""
+    b = Builder(DISCONNECTED_FACES, KIND_DISCONNECTED_FACES, DISCONNECTED_FACES_VERSION, modifier=False)
+    geo = b.input("Geometry", "geo", desc="The pieces as the RBD Bullet Solver plays them")
+    selection = b.input("Selection", "bool", True, desc="The faces to look at. Their partners are always found in the whole geometry")
+    threshold = b.input("Distance Threshold", "float", 0.002, min=0.0, subtype="DISTANCE",
+                        desc="A face has come apart once one of its corners, or its centre, is this much further from its "
+                             "partner than at rest (Blender units, in the object's own space). Glue lets pieces move a little: with "
+                             "too small a value, cracks flicker on pieces that stay together")
+    _single(b, "Distance Threshold")
+    mode = b.menu("Mode", DISCONNECT_MODES, "Create Attribute",
+                  desc="Create Attribute: mark the faces that came apart. Delete Connected: remove the faces that still "
+                       "touch, so an unbroken part looks whole (glass). Delete Disconnected: remove the faces that came apart")
+    _single(b, "Mode")
+    name = b.input("Disconnected Attribute", "str", "disconnected",
+                   desc="Boolean face attribute, true on the faces that were paired and have come apart")
+
+    lacking = None
+    for attr, data_type, domain in ((ATTR_CONNECTED, "BOOLEAN", "CORNER"), (ATTR_CONNECTED_PIECE, "INT", "CORNER"),
+                                    (ATTR_CONNECTED_DIST, "FLOAT", "CORNER"), (ATTR_CONNECTED_CENTRE, "FLOAT", "CORNER"),
+                                    (ATTR_CONNECTED_TARGET, "INT", "FACE")):
+        one = _lacks(b, geo, attr, data_type, domain)
+        lacking = one if lacking is None else b.bmath("OR", lacking, one)
+    missing = _warn(b, lacking, "Nothing to compare: put an RBD Connected Faces node before the RBD Bullet Solver, then bake again")
+    paired_corner = b.bmath("AND", b.named(ATTR_CONNECTED, "BOOLEAN"), b.bmath("NOT", missing))
+    partner = b.named(ATTR_CONNECTED_PIECE, "INT")
+    # only moving apart counts: pressed together a little harder, a crack does not open
+    corner_d, corner_found = _distance_to_piece(b, geo, partner, b.pos())
+    corner_apart = b.bmath("OR", b.bmath("NOT", corner_found),
+                           b.cmp("GREATER_THAN", b.math("SUBTRACT", corner_d, b.named(ATTR_CONNECTED_DIST, "FLOAT")), threshold))
+    # the centre: open once none of the partners that covered it at rest covers it any more (with Face Corners,
+    # two pieces may share the centre of a face; one of them sliding off it while the other slides on is no crack)
+    centre_rest = b.named(ATTR_CONNECTED_CENTRE, "FLOAT")
+    covering = b.bmath("AND", paired_corner, b.cmp("GREATER_EQUAL", centre_rest, 0.0))
+    centre_d, centre_found = _distance_to_piece(b, geo, partner, _on_faces(b, "FLOAT_VECTOR", b.pos()))
+    left_centre = b.bmath("OR", b.bmath("NOT", centre_found),
+                          b.cmp("GREATER_THAN", b.math("SUBTRACT", centre_d, centre_rest), threshold))
+    centre_apart = b.bmath("AND", _any_corner(b, covering), _all_corners(b, b.bmath("OR", b.bmath("NOT", covering), left_centre)))
+    paired = b.bmath("AND", _all_corners(b, paired_corner), _on_faces(b, "BOOLEAN", selection))
+    apart = b.bmath("OR", _any_corner(b, b.bmath("AND", paired_corner, corner_apart)), centre_apart)
+    connected = b.bmath("AND", paired, b.bmath("NOT", apart))
+    disconnected = b.bmath("AND", paired, apart)
+
+    def delete(which):
+        return b.node("GeometryNodeDeleteGeometry", {"Geometry": geo, "Selection": which}, domain="FACE").o
+    out = mode("GEOMETRY", {"Create Attribute": b.store(geo, name, "BOOLEAN", "FACE", disconnected),
+                            "Delete Connected": delete(connected), "Delete Disconnected": delete(disconnected)})
+    # nothing to compare: the geometry as it came, also an attribute of that name it may already carry
+    b.output("Geometry", "geo", b.switch("GEOMETRY", missing, out, geo))
+    return b.finish()
+
+
+def connected_faces():
+    return ensure_group(KIND_CONNECTED_FACES, CONNECTED_FACES_VERSION, build_connected_faces)
+
+
+def disconnected_faces():
+    return ensure_group(KIND_DISCONNECTED_FACES, DISCONNECTED_FACES_VERSION, build_disconnected_faces)
+
+
 def assemble():
     return ensure_group(KIND_ASSEMBLE, 1, build_assemble)
 
@@ -691,5 +968,7 @@ NODES = {
     KIND_CLUSTER: (CLUSTER, cluster),
     KIND_SELECT: (SELECT, select),
     KIND_EXPLODED_VIEW: (EXPLODED_VIEW, exploded_view),
+    KIND_CONNECTED_FACES: (CONNECTED_FACES, connected_faces),
     KIND_BULLET_SOLVER: (BULLET_SOLVER, bullet_solver),
+    KIND_DISCONNECTED_FACES: (DISCONNECTED_FACES, disconnected_faces),
 }

@@ -52,7 +52,9 @@
     - [RBD Constraint Properties](#rbd-constraint-properties)
     - [RBD Cluster](#rbd-cluster)
     - [RBD Exploded View](#rbd-exploded-view)
+    - [RBD Connected Faces](#rbd-connected-faces)
     - [RBD Bullet Solver](#rbd-bullet-solver)
+    - [RBD Disconnected Faces](#rbd-disconnected-faces)
 - [属性](#属性)
 - [初速度与力场](#初速度与力场)
 - [多个物体一起解算](#多个物体一起解算)
@@ -147,7 +149,7 @@ Bullet 无法在几何节点求值的过程中运行，因此 `RBD Bullet Solver
 烘焙失败时不会改动任何数据，之前的烘焙结果仍然可用。
 
 ## 节点
-RBD 节点共 9 个，按数据流动的顺序说明如下。
+RBD 节点共 11 个，按数据流动的顺序说明如下。
 
 #### 三路数据
 按照 H-Style 的做法，各节点之间传递三路数据。
@@ -692,6 +694,58 @@ UV 贴图、内表面 UV 缩放。切面会得到盒式投影的 UV，写入这�
 
 要查看约束，请在节点编辑器中对任意 RBD 节点的 **Constraint Geometry** 输出按 `Ctrl+Shift+左键`，将其连接到查看器节点。
 
+#### RBD Connected Faces
+在解算之前给切面配对：记下每个切面贴着哪一块碎块、离它多远。本节点不改变几何体，要和解算之后的 [RBD Disconnected Faces](#rbd-disconnected-faces) 一起使用。对应 H-Style 的同名节点。
+
+透明的玻璃、冰之类的材质，碎块还没分开时就能看到内部的切面。用这两个节点可以只显示已经分开的切面，没碎开的部分看起来是完整的。
+
+<p align="center">
+  <img width="90%" src="Docs/Images/connected_faces.gif" alt="RBD Connected Faces / RBD Disconnected Faces"><br>
+  <font color="grey">左：没有这两个节点。右：RBD Disconnected Faces 设为 Delete Connected</font>
+</p>
+
+<p align="center">
+  <img width="35%" src="Docs/Images/Nodes/connected_faces.png" alt="RBD Connected Faces"><br>
+  <font color="grey">RBD Connected Faces</font>
+</p>
+
+接在破碎节点（或 `RBD Assemble`）之后、`RBD Bullet Solver` 之前，并且要在任何让碎块彼此错开的节点（比如 `RBD Exploded View`）之前：配对用的是破碎时记下的形状。Constraint Geometry 和 Proxy Geometry 原样传下去。
+
+<table width="100%">
+<thead>
+<tr><td colspan="3"><b>输入</b></td><td><b>说明</b></td></tr>
+</thead>
+<tbody>
+<tr><td colspan="3"><b>Selection</b></td><td>
+选择。要配对的面。
+</td></tr>
+<tr><td colspan="3"><b>Inside Faces Only</b></td><td>
+只看内部面。只处理破碎切出来的面（<code>inside</code> 属性），配对的两边都是。默认开启。<br>
+分开建模、彼此贴在一起的碎块（<code>RBD Assemble</code>）没有内部面，请关闭。
+</td></tr>
+<tr><td colspan="3"><b>Mode</b></td><td>
+模式。
+<p>
+<ul>
+<li>Faces（面）: 离面中心最近的另一块碎块就是整个面的配对对象（默认）</li>
+<li>Face Corners（面拐）: 每个拐角各找各的配对对象，面中心只要被其中一块盖住就行。同时贴着两块碎块的面，在两块都没动时也能隐藏</li>
+</ul>
+</p>
+</td></tr>
+<tr><td colspan="3"><b>Advanced</b></td><td>
+高级。参数组，默认折叠。
+</td></tr>
+<tr><td></td><td colspan="2"><b>Max Pairing Distance</b></td><td>
+最大配对距离。静止时一个面的所有拐角和面中心离配对对象都不超过这个距离，这个面才算配对。默认值为 0.002（2 毫米），单位是 Blender 单位，在物体自身空间里计算。<br>
+分开建模、彼此之间留了小缝的碎块请调大。
+</td></tr>
+</tbody>
+</table>
+
+配对结果写在面拐上（见[属性](#属性)）。启用了 **Detail** 的切面，配对检查在加凹凸之前的平整形状上进行，两侧的凹凸不完全吻合也能配上；静止距离仍在实际的面上量。
+
+已经烘焙的物体，加入本节点后要重新烘焙：解算节点回放的是烘焙那一刻冻结的碎块。
+
 #### RBD Bullet Solver
 解算刚体。对应 H-Style 的同名节点。
 
@@ -775,10 +829,50 @@ Bullet 子步数。每帧的解算步数。碎块运动很快或很薄时请增�
 </tbody>
 </table>
 
+#### RBD Disconnected Faces
+在解算之后找出已经分开的切面，标记出来或者删掉。对应 H-Style 的同名节点。
+
+<p align="center">
+  <img width="35%" src="Docs/Images/Nodes/disconnected_faces.png" alt="RBD Disconnected Faces"><br>
+  <font color="grey">RBD Disconnected Faces</font>
+</p>
+
+接在 `RBD Bullet Solver` 的 Geometry 输出之后，只有 Geometry 一路。上游没有 `RBD Connected Faces`（或者它写的属性缺了任何一个）时，节点上会显示警告，几何体原样输出。
+
+<table width="100%">
+<thead>
+<tr><td colspan="3"><b>输入</b></td><td><b>说明</b></td></tr>
+</thead>
+<tbody>
+<tr><td colspan="3"><b>Selection</b></td><td>
+选择。要检查的面。配对对象始终在整个几何体里找。
+</td></tr>
+<tr><td colspan="3"><b>Distance Threshold</b></td><td>
+距离阈值。某个拐角离配对对象比静止时远了这么多，或者静止时盖住面中心的配对对象都离开了面中心这么多，这个面就算分开了。默认值为 0.002（2 毫米），单位是 Blender 单位，在物体自身空间里计算。<br>
+胶合的碎块之间会有轻微的相对移动：值太小，没碎开的地方会有裂缝闪烁。
+</td></tr>
+<tr><td colspan="3"><b>Mode</b></td><td>
+模式。
+<p>
+<ul>
+<li>Create Attribute（创建属性）: 在分开的面上写入布尔属性（默认）</li>
+<li>Delete Connected（删除相连的面）: 删掉仍然贴在一起的面，让没碎开的部分看起来完整。玻璃用这个</li>
+<li>Delete Disconnected（删除分开的面）: 删掉已经分开的面</li>
+</ul>
+</p>
+</td></tr>
+<tr><td colspan="3"><b>Disconnected Attribute</b></td><td>
+分开属性。Create Attribute 写入的面属性名，默认 <code>disconnected</code>。配对过、现在已经分开的面为真。
+</td></tr>
+</tbody>
+</table>
+
+只有所有拐角都配对了的面才参与判断。没配对的面（开启 **Inside Faces Only** 时的外表面、在 `RBD Connected Faces` 之后才加进来且不带配对属性的几何体）始终保留，属性为假。和 H-Style 不同，没配对的面不算分开，Delete Disconnected 不会删掉它们。配对的碎块整块被删掉时，算作分开。
+
 ## 属性
 RBD 节点之间通过以下属性传递数据。在节点之间插入自己的节点读写这些属性，即可实现节点本身没有提供的控制。
 
-碎块上的属性位于点域，解算时按碎块取平均值。
+碎块上的属性位于点域，解算时按碎块取平均值。`RBD Connected Faces` 写的配对属性在面拐和面上，不参与解算，只给 `RBD Disconnected Faces` 用。
 
 <table width="100%">
 <thead>
@@ -795,6 +889,12 @@ RBD 节点之间通过以下属性传递数据。在节点之间插入自己的�
 <tr><td><code>activate_time</code></td><td>浮点 / 点</td><td>Configure</td><td>起始帧之后多少秒交给解算器</td></tr>
 <tr><td><code>density</code>、<code>friction</code>、<code>bounce</code></td><td>浮点 / 点</td><td>Configure</td><td>负值表示未设置，使用解算节点上的值</td></tr>
 <tr><td><code>cluster</code></td><td>整数 / 点</td><td>Cluster</td><td>簇的编号</td></tr>
+<tr><td><code>rbd_connected</code></td><td>布尔 / 面拐</td><td>Connected Faces</td><td>这个面在静止时贴着另一块碎块</td></tr>
+<tr><td><code>rbd_connected_piece</code></td><td>整数 / 面拐</td><td>Connected Faces</td><td>这个拐角贴着的碎块，没配对时为 -1</td></tr>
+<tr><td><code>rbd_connected_dist</code></td><td>浮点 / 面拐</td><td>Connected Faces</td><td>静止时这个拐角到那块碎块表面的距离</td></tr>
+<tr><td><code>rbd_connected_centre</code></td><td>浮点 / 面拐</td><td>Connected Faces</td><td>静止时面中心到那块碎块的距离；那块碎块没盖住面中心、或者这个面没配对时为 -1</td></tr>
+<tr><td><code>rbd_connected_target</code></td><td>整数 / 面</td><td>Connected Faces</td><td>可以当配对对象的面上为 <code>piece_id</code> + 1，其余为 0。之后才加进来的几何体为 0，不会被当成碎块</td></tr>
+<tr><td><code>disconnected</code></td><td>布尔 / 面</td><td>Disconnected Faces</td><td>配对过、现在已经分开的面。名字可以在节点上改</td></tr>
 <tr><td colspan="4"><b>Constraint Geometry</b></td></tr>
 <tr><td><code>piece_id</code></td><td>整数 / 点</td><td>Material Fracture、Constraints From Rules</td><td>边的这一端连接的碎块</td></tr>
 <tr><td><code>strength</code></td><td>浮点 / 边</td><td>Material Fracture、Constraints From Rules、Constraint Properties、Cluster</td><td>胶合断开的阈值</td></tr>
@@ -859,6 +959,8 @@ RBD 节点之间通过以下属性传递数据。在节点之间插入自己的�
 </table>
 
 FBX 和 VAT 导出的是原始的烘焙结果，不受 **Time Scale** 和 **Frame Offset** 影响。Alembic 导出的是视口中显示的结果。
+
+因此 `RBD Disconnected Faces` 逐帧删面的结果只能用 Alembic 导出。FBX 和 VAT 不会逐帧隐藏切面；开启 **Merge Unbroken Pieces** 时，合并成一块的碎块之间、拐角完全对上的切面会被删掉。
 
 FBX 和 VAT 的导出选项如下。
 
@@ -978,7 +1080,7 @@ VAT 的 `.json` 中还记录了断裂事件：每一对相邻碎块分开的时�
 <tr><td><code>01_wall_smash</code></td><td>被球撞穿的墙</td><td>Material Fracture → Cluster → Configure（+ Select）→ Bullet Solver</td></tr>
 <tr><td><code>02_ground_crack</code></td><td>地裂</td><td>Material Fracture（Cut Through）→ Configure（Set Initial Velocity + Set Activation）→ Bullet Solver</td></tr>
 <tr><td><code>03_explosion</code></td><td>爆炸</td><td>Material Fracture → Configure（Set Initial Velocity）→ Bullet Solver</td></tr>
-<tr><td><code>04_glass</code></td><td>被击穿的玻璃</td><td>Material Fracture（Glass）→ Configure（+ Select）→ Bullet Solver</td></tr>
+<tr><td><code>04_glass</code></td><td>被击穿的玻璃</td><td>Material Fracture（Glass）→ Connected Faces → Configure（+ Select）→ Bullet Solver → Disconnected Faces（Delete Connected）</td></tr>
 <tr><td><code>05_wood_post</code></td><td>被撞断的木柱</td><td>Material Fracture（Wood）→ Cluster → Configure（+ Select）→ Bullet Solver</td></tr>
 <tr><td><code>06_brick_wall</code></td><td>由现成的砖块组成的墙</td><td>Assemble → Constraints From Rules → Configure（+ 两个 Select）→ Bullet Solver</td></tr>
 <tr><td><code>07_explosion_wind</code></td><td>风中的爆炸</td><td>Material Fracture → Configure（Set Initial Velocity）→ Bullet Solver，以及风和湍流两个力场</td></tr>
@@ -1015,6 +1117,10 @@ VAT 的 `.json` 中还记录了断裂事件：每一对相邻碎块分开的时�
 * 启用 **Detail** 后，切面与外表面在接缝处位置重合但没有焊接
 * 每块碎块在解算时对应一个 Blender 物体。500 块没有问题，2000 块以上会明显变慢
 * 断裂事件只随 VAT 导出
+* `RBD Disconnected Faces` 的逐帧删面只能经 Alembic 导出
+* `RBD Connected Faces` 的 Faces 模式只看离面中心最近的那块碎块；同时贴着两块碎块的面请改用 Face Corners
+* 面中间的开口只在面中心检测：偏离中心的开口看不出来。凹形面的中心可能落在面外，这样的面不配对，一直显示
+* Alembic 导出不写材质分组 (face sets)，导入后所有面是同一个材质
 * 场景的单位缩放不为 1 时不予考虑，一个 Blender 单位始终视为 1 米
 * 导出会直接覆盖同名的文件
 

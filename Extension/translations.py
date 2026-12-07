@@ -214,6 +214,28 @@ ZH = {
     'Piece Count': '碎块数',
     'Cache Start Frame': '缓存起始帧',
     'Shift the baked motion in time, in frames': '把烘焙的运动在时间上平移，单位是帧',
+    # RBD Connected Faces / RBD Disconnected Faces
+    'The faces to pair': '要配对的面',
+    'Inside Faces Only': '只看内部面',
+    'Only the faces made by the fracture (the inside attribute), on both sides of a pair. Off: every face, for pieces that were modelled apart and touch':
+        '只处理破碎切出来的面（inside 属性），配对的两边都是。关掉：处理所有面，用于分开建模、彼此贴在一起的碎块',
+    'Face Corners': '面拐',
+    'Faces: the nearest other piece to the centre of a face is its partner, for all its corners. Face Corners: every corner finds its own partner, so a face that touches two pieces can be hidden too, while both stay':
+        '面：离面中心最近的另一块碎块就是它的配对对象，所有拐角都用它。面拐：每个拐角各找各的配对对象，所以同时贴着两块碎块的面，在两块都没动时也能被隐藏',
+    'Max Pairing Distance': '最大配对距离',
+    "A face is paired only if its corners and its centre are this close to their partner at rest (Blender units, in the object's own space). Raise it for pieces that were modelled with small gaps between them":
+        '静止时所有拐角和面中心离配对对象都不超过这个距离，这个面才算配对（Blender 单位，物体自身空间）。分开建模、彼此之间留了小缝的碎块要调大',
+    'The pieces as the RBD Bullet Solver plays them': 'RBD Bullet Solver 播放出来的碎块',
+    'The faces to look at. Their partners are always found in the whole geometry': '要检查的面。它们的配对对象始终在整个几何体里找',
+    "A face has come apart once one of its corners, or its centre, is this much further from its partner than at rest (Blender units, in the object's own space). Glue lets pieces move a little: with too small a value, cracks flicker on pieces that stay together":
+        '某个拐角或面中心离配对对象比静止时远了这么多，这个面就算分开了（Blender 单位，物体自身空间）。胶合的碎块之间会有轻微的相对移动：值太小，没分开的碎块上会有裂缝闪烁',
+    'Create Attribute': '创建属性',
+    'Delete Connected': '删除相连的面',
+    'Delete Disconnected': '删除分开的面',
+    'Create Attribute: mark the faces that came apart. Delete Connected: remove the faces that still touch, so an unbroken part looks whole (glass). Delete Disconnected: remove the faces that came apart':
+        '创建属性：标记已经分开的面。删除相连的面：删掉仍然贴在一起的面，让没碎开的部分看起来完整（玻璃）。删除分开的面：删掉已经分开的面',
+    'Disconnected Attribute': '分开属性',
+    'Boolean face attribute, true on the faces that were paired and have come apart': '布尔型面属性，在配对过、现在已经分开的面上为真',
 }
 
 # interface text that reads the same in every language

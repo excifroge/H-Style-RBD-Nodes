@@ -828,6 +828,600 @@ if wanted("forces"):
     c.done()
 
 
+# ---------------------------------------------------------------- RBD Connected Faces / RBD Disconnected Faces
+CF, DF = nodes_rbd.KIND_CONNECTED_FACES, nodes_rbd.KIND_DISCONNECTED_FACES
+
+
+def faces_of(ob):
+    """The evaluated mesh of `ob` as numpy, in the object's own space: positions, piece per point, the faces
+    (first corner, corner count, point of every corner, face of every corner) and the attributes the two nodes
+    read and write (None when missing)."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = ob.evaluated_get(dg).to_mesh()
+    nv, nf, nl = len(me.vertices), len(me.polygons), len(me.loops)
+    m = {"co": np.empty(nv * 3, np.float32), "start": np.empty(nf, np.int32), "count": np.empty(nf, np.int32),
+         "vert": np.empty(nl, np.int32)}
+    me.vertices.foreach_get("co", m["co"])
+    me.polygons.foreach_get("loop_start", m["start"])
+    me.polygons.foreach_get("loop_total", m["count"])
+    me.loops.foreach_get("vertex_index", m["vert"])
+    m["co"] = m["co"].reshape(-1, 3).astype(np.float64)
+    for key, name, n, dtype, width in (("piece", "piece_id", nv, np.int32, 1), ("inside", "inside", nf, bool, 1),
+                                       ("rest", "rbd_rest", nv, np.float32, 3), ("fid", "test_fid", nf, np.int32, 1),
+                                       ("paired", nodes_rbd.ATTR_CONNECTED, nl, bool, 1),
+                                       ("partner", nodes_rbd.ATTR_CONNECTED_PIECE, nl, np.int32, 1),
+                                       ("d0", nodes_rbd.ATTR_CONNECTED_DIST, nl, np.float32, 1),
+                                       ("c0", nodes_rbd.ATTR_CONNECTED_CENTRE, nl, np.float32, 1),
+                                       ("target", nodes_rbd.ATTR_CONNECTED_TARGET, nf, np.int32, 1),
+                                       ("disconnected", "disconnected", nf, bool, 1)):
+        a = me.attributes.get(name)
+        m[key] = None
+        if a is not None:
+            m[key] = np.empty(n * width, dtype)
+            a.data.foreach_get("value" if width == 1 else "vector", m[key])
+            if width > 1:
+                m[key] = m[key].reshape(-1, width).astype(np.float64)
+    ob.evaluated_get(dg).to_mesh_clear()
+    m["face"] = np.repeat(np.arange(nf), m["count"])
+    m["face_piece"] = m["piece"][m["vert"][m["start"]]] if m["piece"] is not None else np.zeros(nf, np.int32)
+    return m
+
+
+def face_paired(m):
+    return np.logical_and.reduceat(m["paired"], m["start"]) if len(m["start"]) else np.zeros(0, bool)
+
+
+def face_centres(m, co=None):
+    co = m["co"] if co is None else co
+    return np.add.reduceat(co[m["vert"]], m["start"]) / m["count"][:, None]
+
+
+def piece_trees(m, co=None, by_target=True):
+    """One BVH tree per piece: the reference for "nearest point on piece p". Made of the faces marked as possible
+    partners (rbd_connected_target), or of all faces of the piece."""
+    from mathutils.bvhtree import BVHTree
+    co = m["co"] if co is None else co
+    verts = [tuple(v) for v in co]
+    polys = {}
+    for f in range(len(m["start"])):
+        if by_target:
+            if m["target"] is None or m["target"][f] <= 0:
+                continue
+            p = int(m["target"][f]) - 1
+        else:
+            p = int(m["face_piece"][f])
+        polys.setdefault(p, []).append(m["vert"][m["start"][f]:m["start"][f] + m["count"][f]].tolist())
+    return {p: BVHTree.FromPolygons(verts, ps) for p, ps in polys.items()}
+
+
+def near(tree, p):
+    return tree.find_nearest(p)[3] if tree is not None else None
+
+
+def connected_reference(m, mode, reach=0.002, inside_only=True):
+    """RBD Connected Faces redone with BVH trees: on the flat shape (rbd_rest) find the nearest other piece, pair a
+    face when all its corners touch their partner and its centre is covered by one of them; measure the rest
+    distances on the real shape. Returns (faces whose pairing differs, corners whose partner is not a nearest
+    other piece, worst error of the stored distances, faces whose target mark is wrong)."""
+    flat = m["rest"] if m["rest"] is not None else m["co"]
+    eligible = np.ones(len(m["start"]), bool) if not inside_only else m["inside"].copy()
+    want_target = np.where(eligible, m["face_piece"] + 1, 0)
+    bad_targets = int((m["target"] != want_target).sum())
+    trees, real = piece_trees(m, flat), piece_trees(m)
+    centre, real_centre = face_centres(m, flat), face_centres(m)
+    wrong_faces, not_nearest, worst = [], 0, 0.0
+    for f in range(len(m["start"])):
+        own = int(m["face_piece"][f])
+        corners = range(m["start"][f], m["start"][f] + m["count"][f])
+        ok_all, covered = bool(eligible[f]), False
+        for l in corners:
+            p = flat[m["vert"][l]]
+            search = centre[f] if mode == "Faces" else p + 0.2 * (centre[f] - p)
+            dist = {q: t.find_nearest(search)[3] for q, t in trees.items() if q != own}
+            best = min(dist, key=dist.get) if dist else None
+            q = int(m["partner"][l])
+            if m["paired"][l] and (q not in dist or dist[q] > dist[best] + 1e-6):
+                not_nearest += 1
+            chosen = q if (q in dist and best is not None and dist[q] <= dist[best] + 1e-6) else best
+            slack = min(1e-6 * (1.0 + float(np.linalg.norm(p))), 0.1 * reach + 1e-6)
+            if chosen is None or near(trees[chosen], p) > reach + slack:
+                ok_all = False
+            elif near(trees[chosen], centre[f]) <= reach + slack:
+                covered = True
+            if m["paired"][l] and q in real:
+                worst = max(worst, abs(near(real[q], m["co"][m["vert"][l]]) - float(m["d0"][l])))
+                want_c = near(real[q], real_centre[f]) if near(trees[q], centre[f]) <= reach + slack else -1.0
+                worst = max(worst, abs(want_c - float(m["c0"][l])))
+        node = m["paired"][corners.start:corners.stop]
+        if bool(node.all()) != (ok_all and covered) or bool(node.any()) != bool(node.all()):
+            wrong_faces.append(f)
+    return wrong_faces, not_nearest, worst, bad_targets
+
+
+def disconnected_reference(m, threshold):
+    """RBD Disconnected Faces redone with BVH trees: (disconnected per face, connected per face, corners within
+    1e-5 of the threshold, where float rounding may decide either way)."""
+    trees, centre = piece_trees(m), face_centres(m)
+    nf = len(m["start"])
+    apart, paired, marginal = np.zeros(nf, bool), np.zeros(nf, bool), 0
+    for f in range(nf):
+        corners = range(m["start"][f], m["start"][f] + m["count"][f])
+        if not m["paired"][corners.start:corners.stop].all():
+            continue
+        paired[f] = True
+        cover = []
+        for l in corners:
+            t = trees.get(int(m["partner"][l]))
+            if t is None:
+                apart[f] = True
+                continue
+            g = near(t, m["co"][m["vert"][l]]) - float(m["d0"][l])
+            marginal += abs(g - threshold) < 1e-5
+            apart[f] |= g > threshold
+            if m["c0"][l] >= 0.0:
+                cover.append(near(t, centre[f]) - float(m["c0"][l]))
+        if cover:
+            marginal += sum(abs(g - threshold) < 1e-5 for g in cover)
+            apart[f] |= all(g > threshold for g in cover)
+    return paired & apart, paired & ~apart, marginal
+
+
+def blocks(name, specs):
+    """Boxes (piece_id, size, centre) in one mesh, each modelled apart, no inside attribute."""
+    import bmesh
+    pieces = []
+
+    def f(bm):
+        for piece, size, centre in specs:
+            made = bmesh.ops.create_cube(bm, size=1.0)
+            bmesh.ops.scale(bm, vec=size, verts=made["verts"])
+            bmesh.ops.translate(bm, vec=centre, verts=made["verts"])
+            pieces.extend([piece] * len(made["verts"]))
+    me = T.mesh_from_bmesh(name, f)
+    me.attributes.new("piece_id", "INT", "POINT").data.foreach_set("value", np.array(pieces, np.int32))
+    return me
+
+
+def two_boxes(gap):
+    """Two unit cubes side by side, `gap` apart, modelled as separate pieces (piece_id 0 and 1, no inside)."""
+    return blocks("Pair", [(0, (1.0, 1.0, 1.0), (-0.5 - gap / 2, 0.0, 0.0)), (1, (1.0, 1.0, 1.0), (0.5 + gap / 2, 0.0, 0.0))])
+
+
+def face_at(m, piece, point):
+    """The face of `piece` whose centre is at `point`."""
+    d = np.linalg.norm(face_centres(m) - np.array(point), axis=1)
+    d[m["face_piece"] != piece] = np.inf
+    return int(np.argmin(d)) if d.min() < 1e-4 else None
+
+
+def pipeline(ob, cf_inputs, middle=None, df_inputs=None):
+    """Group Input -> RBD Connected Faces -> [middle(tree, socket) -> socket] -> RBD Disconnected Faces -> Group Output."""
+    tree = bpy.data.node_groups.new("Faces " + ob.name, "GeometryNodeTree")
+    tree.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    tree.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    gin, gout = tree.nodes.new("NodeGroupInput"), tree.nodes.new("NodeGroupOutput")
+    cf, df = tree.nodes.new("GeometryNodeGroup"), tree.nodes.new("GeometryNodeGroup")
+    cf.node_tree, df.node_tree = nodes_rbd.connected_faces(), nodes_rbd.disconnected_faces()
+    tree.links.new(gin.outputs[0], cf.inputs["Geometry"])
+    sock = cf.outputs["Geometry"]
+    if middle is not None:
+        sock = middle(tree, sock)
+    tree.links.new(sock, df.inputs["Geometry"])
+    tree.links.new(df.outputs["Geometry"], gout.inputs[0])
+    for node, values in ((cf, cf_inputs), (df, df_inputs or {})):
+        for k, v in values.items():
+            node.inputs[k].default_value = v
+    mod = ob.modifiers.new("RBD", "NODES")
+    mod.node_group = tree
+    return mod, tree, cf, df
+
+
+def of_piece(tree, piece):
+    """A selection field: the points of one piece."""
+    named = tree.nodes.new("GeometryNodeInputNamedAttribute")
+    named.data_type = "INT"
+    named.inputs["Name"].default_value = "piece_id"
+    cmp = tree.nodes.new("FunctionNodeCompare")
+    cmp.data_type, cmp.operation = "INT", "EQUAL"
+    tree.links.new(named.outputs["Attribute"], cmp.inputs[0])
+    cmp.inputs[1].default_value = piece
+    return cmp
+
+
+def mover(piece):
+    """middle(): moves one piece, as the solver would. Returns (middle, the Set Position node)."""
+    holder = {}
+
+    def middle(tree, sock):
+        sp = tree.nodes.new("GeometryNodeSetPosition")
+        tree.links.new(sock, sp.inputs["Geometry"])
+        tree.links.new(of_piece(tree, piece).outputs[0], sp.inputs["Selection"])
+        holder["node"] = sp
+        return sp.outputs["Geometry"]
+    return middle, holder
+
+
+def interface(group):
+    items = [it for it in group.interface.items_tree if it.item_type == "SOCKET"]
+    return [it.name for it in items if it.in_out == "INPUT"], [it.name for it in items if it.in_out == "OUTPUT"]
+
+
+if wanted("faces"):
+    c = REP.case("faces")
+    try:
+        import time
+        fresh(60)
+        ins, outs = interface(nodes_rbd.connected_faces())
+        c.check("connected_faces_interface", ins == ["Geometry", "Constraint Geometry", "Proxy Geometry", "Selection",
+                                                     "Inside Faces Only", "Mode", "Max Pairing Distance"]
+                and outs == ["Geometry", "Constraint Geometry", "Proxy Geometry"], [ins, outs])
+        ins, outs = interface(nodes_rbd.disconnected_faces())
+        c.check("disconnected_faces_interface", ins == ["Geometry", "Selection", "Distance Threshold", "Mode",
+                                                        "Disconnected Attribute"] and outs == ["Geometry"], [ins, outs])
+
+        # a glass pane hit by a ball, as in Examples/04_glass, but with glue that holds where the ball did not pass
+        pane = T.add_object("Glass", T.box("Glass", (3.0, 0.05, 2.0), (0.0, 0.0, 1.0)))
+        mod, tree, n = chain(pane, F, CF, S, DF)
+        # every face gets a number of its own, so that what a delete leaves can be compared face by face
+        fid = tree.nodes.new("GeometryNodeStoreNamedAttribute")
+        fid.data_type, fid.domain = "INT", "FACE"
+        fid.inputs["Name"].default_value = "test_fid"
+        tree.links.new(tree.nodes.new("GeometryNodeInputIndex").outputs[0], fid.inputs["Value"])
+        tree.links.new(n[F].outputs["Geometry"], fid.inputs["Geometry"])
+        tree.links.new(fid.outputs["Geometry"], n[CF].inputs["Geometry"])
+        for name, v in {"Material Type": "Glass", "Impact Point": (0.3, 0.0, 1.2), "Radial Crack Number": 16,
+                        "Concentric Crack Number": 6, "Impact Spread": 2.2, "Primary Strength": 1.0,
+                        "Strength Variance": 0.6}.items():
+            n[F].inputs[name].default_value = v
+        n[S].inputs["End Frame"].default_value = 60
+        n[S].inputs["Start Asleep"].default_value = True
+        col = bpy.data.collections.new("Colliders")
+        bpy.context.scene.collection.children.link(col)
+        ball = bpy.data.objects.new("Ball", T.icosphere("Ball", 0.22))
+        col.objects.link(ball)
+        ball.location = (0.3, -6.0, 1.2)
+        ball.keyframe_insert("location", frame=1)
+        ball.location = (0.3, 6.0, 1.2)
+        ball.keyframe_insert("location", frame=16)
+        n[S].inputs["Collision Objects"].default_value = col
+
+        show(tree, n[F], "Geometry")
+        before = faces_of(pane)
+        show(tree, n[F], "Constraint Geometry")
+        bonds_before = len(edges_of(pane)[0])
+        t0 = time.perf_counter()
+        show(tree, n[CF], "Geometry")
+        cf_seconds = time.perf_counter() - t0
+        rest = faces_of(pane)
+        c.check("no_node_warnings", len(mod.node_warnings) == 0, [w.message for w in mod.node_warnings][:3])
+        show(tree, n[CF], "Constraint Geometry")
+        c.check("constraints_pass_through", len(edges_of(pane)[0]) == bonds_before, bonds_before)
+        show(tree, n[CF], "Geometry")
+        c.check("geometry_left_alone", np.array_equal(rest["co"], before["co"]) and np.array_equal(rest["vert"], before["vert"])
+                and np.array_equal(rest["piece"], before["piece"]))
+        inside_f = rest["inside"]
+        paired_f = face_paired(rest)
+        c.set(pieces=int(rest["piece"].max()) + 1, faces=len(inside_f), inside_faces=int(inside_f.sum()),
+              paired_faces=int(paired_f.sum()), connected_faces_seconds=round(cf_seconds, 3),
+              worst_rest_distance=float(rest["d0"][rest["paired"]].max()))
+        c.check("every_inside_face_paired_at_rest", np.array_equal(paired_f, inside_f),
+                [int((inside_f & ~paired_f).sum()), int((paired_f & ~inside_f).sum())])
+        c.check("unpaired_corners_say_so", bool((rest["partner"][~rest["paired"]] == -1).all())
+                and bool((rest["d0"][~rest["paired"]] == 0.0).all()) and bool((rest["c0"][~rest["paired"]] == -1.0).all()))
+        c.check("rest_distances_tiny", float(rest["d0"][rest["paired"]].max()) < 1e-5)
+        for mode_name in ("Faces", "Face Corners"):
+            n[CF].inputs["Mode"].default_value = mode_name
+            m = faces_of(pane)
+            wrong, not_nearest, worst, bad_targets = connected_reference(m, mode_name)
+            c.check(f"{mode_name.lower().replace(' ', '_')}_mode_matches_reference",
+                    not wrong and not_nearest == 0 and worst < 1e-5 and bad_targets == 0, [len(wrong), not_nearest, worst, bad_targets])
+        c.set(face_corners_mode_paired_faces=int(face_paired(m).sum()))
+        n[CF].inputs["Mode"].default_value = "Faces"
+
+        # before the bake the solver plays the pieces where they lie: nothing has come apart
+        show(tree, n[DF], "Geometry")
+        for mode_name, faces_left in (("Create Attribute", len(inside_f)), ("Delete Connected", int((~inside_f).sum())),
+                                      ("Delete Disconnected", len(inside_f))):
+            n[DF].inputs["Mode"].default_value = mode_name
+            m = faces_of(pane)
+            ok = len(m["start"]) == faces_left and len(mod.node_warnings) == 0
+            if mode_name == "Create Attribute":
+                ok = ok and m["disconnected"] is not None and not m["disconnected"].any()
+            if mode_name == "Delete Connected":
+                ok = ok and not m["inside"].any()
+            c.check("unbaked_" + mode_name.lower().replace(" ", "_"), ok, [len(m["start"]), faces_left])
+
+        # the bake: the frozen pieces carry the pairing; compare every frame with the reference
+        res = sim.bake_many(bpy.context, [pane])[0]
+        c.set(baked_pieces=res.pieces, bake_seconds=round(res.seconds, 2))
+        n[DF].inputs["Mode"].default_value = "Create Attribute"
+        history, mismatches, marginal, seconds = [], 0, 0, []
+        for frame in range(1, 61):
+            t0 = time.perf_counter()
+            bpy.context.scene.frame_set(frame)
+            m = faces_of(pane)
+            seconds.append(time.perf_counter() - t0)
+            ref_apart, together, edge = disconnected_reference(m, 0.002)
+            marginal += edge
+            mismatches += int((m["disconnected"] != ref_apart).sum())
+            history.append(m["disconnected"].copy())
+        history = np.array(history)
+        reconnected = int(((history[:-1]) & ~history[1:]).any(0).sum())
+        c.set(disconnected_by_frame={f: int(history[f - 1].sum()) for f in (1, 8, 16, 30, 45, 60)},
+              faces_that_reconnect=reconnected, worst_frame_seconds=round(max(seconds), 4), corners_at_the_threshold=marginal)
+        c.check("matches_reference_after_bake", mismatches == 0, mismatches)
+        c.check("nothing_apart_on_the_first_frame", not history[0].any(), int(history[0].sum()))
+        c.check("ball_opens_the_pane", history[-1].sum() > 50 and history[-1].sum() < paired_f.sum() - 20,
+                [int(history[-1].sum()), int(paired_f.sum())])
+        c.check("few_faces_flicker", reconnected <= 0.05 * paired_f.sum(), reconnected)
+        # what the two delete modes leave, face by face (frame 60)
+        ids = set(m["fid"].tolist())
+        n[DF].inputs["Mode"].default_value = "Delete Connected"
+        left_connected = set(faces_of(pane)["fid"].tolist())
+        n[DF].inputs["Mode"].default_value = "Delete Disconnected"
+        left_disconnected = set(faces_of(pane)["fid"].tolist())
+        c.check("delete_modes_remove_the_right_faces",
+                left_connected == ids - set(m["fid"][together].tolist())
+                and left_disconnected == ids - set(m["fid"][history[-1]].tolist()),
+                [len(left_connected), len(left_disconnected), len(ids)])
+
+        # Alembic takes what the viewport shows, frame by frame: the faces appear in the file as they do here
+        from Extension import export
+        n[DF].inputs["Mode"].default_value = "Delete Connected"
+        shown = {}
+        for frame in (1, 60):
+            bpy.context.scene.frame_set(frame)
+            shown[frame] = len(faces_of(pane)["start"])
+        path = os.path.join(OUT, "faces_glass.abc")
+        export.export_alembic(bpy.context, pane, path)
+        before_import = set(bpy.data.objects)
+        bpy.ops.wm.alembic_import(filepath=path, as_background_job=False)
+        abc = next(o for o in bpy.data.objects if o not in before_import and o.type == "MESH")
+        in_file = {}
+        for frame in (1, 60):
+            bpy.context.scene.frame_set(frame)
+            in_file[frame] = len(abc.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.polygons)
+        bpy.data.objects.remove(abc)
+        c.check("alembic_carries_the_faces", in_file == shown and shown[1] < shown[60], [shown, in_file])
+
+        # the threshold: 0 opens at least as many, a huge one none
+        n[DF].inputs["Mode"].default_value = "Create Attribute"
+        counts = {}
+        for thr in (0.0, 0.002, 0.02, 100.0):
+            n[DF].inputs["Distance Threshold"].default_value = thr
+            counts[thr] = int(faces_of(pane)["disconnected"].sum())
+        n[DF].inputs["Distance Threshold"].default_value = 0.002
+        c.set(disconnected_at_frame_60_by_threshold=counts)
+        c.check("threshold_orders_the_count", counts[0.0] >= counts[0.002] >= counts[0.02] >= counts[100.0] == 0, counts)
+        n[DF].inputs["Selection"].default_value = False
+        c.check("selection_off_marks_nothing", not faces_of(pane)["disconnected"].any())
+        n[DF].inputs["Selection"].default_value = True
+        n[DF].inputs["Disconnected Attribute"].default_value = "opened"
+        dg = bpy.context.evaluated_depsgraph_get()
+        me = pane.evaluated_get(dg).to_mesh()
+        c.check("attribute_name_is_used", "opened" in me.attributes and "disconnected" not in me.attributes)
+        pane.evaluated_get(dg).to_mesh_clear()
+        n[DF].inputs["Disconnected Attribute"].default_value = "disconnected"
+
+        # missing data: a warning, and the geometry passes through untouched
+        n[DF].inputs["Mode"].default_value = "Delete Connected"
+        tree.links.new(n[F].outputs["Geometry"], n[DF].inputs["Geometry"])
+        m = faces_of(pane)
+        warn = [w.message for w in mod.node_warnings]
+        c.check("without_connected_faces_warns_and_passes", len(m["start"]) == len(inside_f)
+                and any("RBD Connected Faces" in w for w in warn), [len(m["start"]), warn])
+        tree.links.new(n[S].outputs["Geometry"], n[DF].inputs["Geometry"])
+        show(tree, n[CF], "Geometry")
+        gin = next(x for x in tree.nodes if x.bl_idname == "NodeGroupInput")
+        tree.links.new(gin.outputs[0], n[CF].inputs["Geometry"])
+        m = faces_of(pane)
+        warn = [w.message for w in mod.node_warnings]
+        c.check("without_pieces_warns_and_pairs_nothing", m["paired"] is not None and not m["paired"].any()
+                and any("piece_id" in w for w in warn), warn)
+
+        # ---- small scenes with a known answer (pieces modelled apart: Inside Faces Only off)
+        def scene(name, specs, cf_inputs, middle=None, df_inputs=None):
+            ob = T.add_object(name, blocks(name, specs))
+            return (ob, *pipeline(ob, {"Inside Faces Only": False, **cf_inputs}, middle, df_inputs))
+
+        def connected_only(ob, cf):
+            """Show the output of Connected Faces itself."""
+            tree = cf.id_data
+            gout = next(x for x in tree.nodes if x.bl_idname == "NodeGroupOutput")
+            tree.links.new(cf.outputs["Geometry"], gout.inputs[0])
+            return faces_of(ob)
+
+        # the gap decides
+        for gap, reach, want in ((0.0, 0.001, 2), (0.0005, 0.001, 2), (0.003, 0.001, 0), (0.003, 0.005, 2)):
+            ob = T.add_object("Pair", two_boxes(gap))
+            mod2, tree2, cf2, df2 = pipeline(ob, {"Inside Faces Only": False, "Max Pairing Distance": reach})
+            got = int(face_paired(connected_only(ob, cf2)).sum())
+            c.check(f"modelled_apart_gap_{gap}_reach_{reach}", got == want and len(mod2.node_warnings) == 0,
+                    [got, want, [w.message for w in mod2.node_warnings]])
+            if gap == 0.0 and reach == 0.001:
+                cf2.inputs["Inside Faces Only"].default_value = True
+                m = faces_of(ob)
+                c.check("inside_only_without_inside_warns", not m["paired"].any()
+                        and any("inside" in w.message for w in mod2.node_warnings), [w.message for w in mod2.node_warnings])
+            bpy.data.objects.remove(ob)
+
+        # geometry far away does not widen the pairing distance near by
+        ob, mod2, tree2, cf2, df2 = scene("Far", [(0, (1, 1, 1), (-0.5025, 0, 0)), (1, (1, 1, 1), (0.5025, 0, 0)),
+                                                  (2, (0.1, 0.1, 0.1), (5000.0, 0, 0))], {"Max Pairing Distance": 0.001})
+        got = int(face_paired(connected_only(ob, cf2)).sum())
+        c.check("far_geometry_does_not_widen_the_reach", got == 0, got)
+        bpy.data.objects.remove(ob)
+
+        # the same pair 5 km from the object's origin (in its own coordinates): a 5 mm gap stays a gap
+        for gap, want in ((0.005, 0), (0.0, 2)):
+            half = 0.5 + gap / 2
+            ob, mod2, tree2, cf2, df2 = scene("FarPair", [(0, (1, 1, 1), (5000.0 - half, 0, 0)), (1, (1, 1, 1), (5000.0 + half, 0, 0))], {})
+            got = int(face_paired(connected_only(ob, cf2)).sum())
+            c.check(f"far_from_the_origin_gap_{gap}", got == want, [got, want])
+            bpy.data.objects.remove(ob)
+
+        # the selection is a field on the faces as they are, not on the flat shape: two boxes moved up 1 cm after
+        # rbd_rest was written; Selection = Position Z > 5 mm takes in the two faces where they touch (z = 1 cm)
+        me = blocks("Up", [(0, (1, 1, 1), (0, 0, -0.5)), (1, (1, 1, 1), (0, 0, 0.5))])
+        co = np.empty(len(me.vertices) * 3, np.float32)
+        me.vertices.foreach_get("co", co)
+        me.attributes.new("rbd_rest", "FLOAT_VECTOR", "POINT").data.foreach_set("vector", co)
+        co = co.reshape(-1, 3)
+        co[:, 2] += 0.01
+        me.vertices.foreach_set("co", co.ravel())
+        me.update()
+        ob = T.add_object("Up", me)
+        mod2, tree2, cf2, df2 = pipeline(ob, {"Inside Faces Only": False})
+        xyz = tree2.nodes.new("ShaderNodeSeparateXYZ")
+        tree2.links.new(tree2.nodes.new("GeometryNodeInputPosition").outputs[0], xyz.inputs[0])
+        above = tree2.nodes.new("FunctionNodeCompare")
+        above.data_type, above.operation = "FLOAT", "GREATER_THAN"
+        tree2.links.new(xyz.outputs["Z"], above.inputs[0])
+        above.inputs[1].default_value = 0.005
+        tree2.links.new(above.outputs[0], cf2.inputs["Selection"])
+        m = connected_only(ob, cf2)
+        touching = [face_at(m, 0, (0, 0, 0.01)), face_at(m, 1, (0, 0, 0.01))]
+        paired = face_paired(m)
+        c.check("selection_is_read_on_the_faces_as_they_are", None not in touching and all(paired[f] for f in touching)
+                and int(paired.sum()) == 2, [touching, int(paired.sum())])
+        bpy.data.objects.remove(ob)
+
+        # a plate resting on a frame: the four corners touch, the middle is open: the plate's face stays
+        frame = [(0, (1, 1, 0.1), (0, 0, 0.05)), (1, (0.1, 1, 0.1), (-0.45, 0, -0.05)), (1, (0.1, 1, 0.1), (0.45, 0, -0.05)),
+                 (1, (0.8, 0.1, 0.1), (0, -0.45, -0.05)), (1, (0.8, 0.1, 0.1), (0, 0.45, -0.05))]
+        for mode_name in ("Faces", "Face Corners"):
+            ob, mod2, tree2, cf2, df2 = scene("Frame", frame, {"Mode": mode_name})
+            m = connected_only(ob, cf2)
+            under = face_at(m, 0, (0, 0, 0))
+            tops = [face_at(m, 1, p) for p in ((-0.45, 0, 0), (0.45, 0, 0), (0, -0.45, 0), (0, 0.45, 0))]
+            paired = face_paired(m)
+            c.check(f"open_middle_is_not_paired_{mode_name.lower().replace(' ', '_')}",
+                    under is not None and not paired[under] and all(t is not None and paired[t] for t in tops)
+                    and int(paired.sum()) == 4, [under, tops, int(paired.sum())])
+            bpy.data.objects.remove(ob)
+
+        # a plate on a slab with a hole off to the side. The slab slides: the corners stay on it, but the hole
+        # comes under the middle of the plate. A small slide that keeps the middle covered is not a crack.
+        slab = [(0, (1, 1, 0.1), (0, 0, 0.05)), (1, (2.2, 1, 0.1), (-0.4, 0, -0.05)), (1, (0.2, 1, 0.1), (1.4, 0, -0.05)),
+                (1, (0.6, 0.2, 0.1), (1.0, -0.4, -0.05)), (1, (0.6, 0.2, 0.1), (1.0, 0.4, -0.05))]
+        middle, held = mover(1)
+        ob, mod2, tree2, cf2, df2 = scene("Slab", slab, {}, middle)
+        got = {}
+        for shift in (0.0, -0.1, -1.0):
+            held["node"].inputs["Offset"].default_value = (shift, 0.0, 0.0)
+            m = faces_of(ob)
+            got[shift] = bool(m["disconnected"][face_at(m, 0, (0, 0, 0))])
+        c.check("hole_under_the_middle_opens_the_face", got == {0.0: False, -0.1: False, -1.0: True}, got)
+        bpy.data.objects.remove(ob)
+
+        # a face under two pieces: Face Corners pairs it with both, and it opens when either of them leaves
+        t_face = [(0, (2, 1, 0.1), (0, 0, -0.05)), (1, (1, 1, 0.1), (-0.5, 0, 0.05)), (2, (1, 1, 0.1), (0.5, 0, 0.05))]
+        for mode_name, want_paired in (("Faces", False), ("Face Corners", True)):
+            middle, held = mover(2)
+            ob, mod2, tree2, cf2, df2 = scene("Two", t_face, {"Mode": mode_name}, middle)
+            m = faces_of(ob)
+            top = face_at(m, 0, (0, 0, 0))
+            corners = slice(m["start"][top], m["start"][top] + m["count"][top])
+            partners = sorted(m["partner"][corners].tolist())
+            ok = bool(face_paired(m)[top]) == want_paired and (partners == [1, 1, 2, 2] or not want_paired)
+            if want_paired:
+                opened = {}
+                for k, (piece, lift) in enumerate(((2, 0.0), (2, 0.05), (1, 0.05))):
+                    tree2.links.new(of_piece(tree2, piece).outputs[0], held["node"].inputs["Selection"])
+                    held["node"].inputs["Offset"].default_value = (0.0, 0.0, lift)
+                    opened[f"piece {piece} up {lift}"] = bool(faces_of(ob)["disconnected"][top])
+                ok = ok and list(opened.values()) == [False, True, True]
+                c.set(face_under_two_pieces=opened)
+            c.check(f"face_under_two_pieces_{mode_name.lower().replace(' ', '_')}", ok, [bool(face_paired(m)[top]), partners])
+            bpy.data.objects.remove(ob)
+
+        # two pieces wider than the face meet over its centre (Face Corners: both cover it). Sliding together
+        # along the face, one leaves the centre and the other takes over: the face stays covered. Lifted: open
+        wide = [(0, (1, 1, 0.1), (0, 0, -0.05)), (1, (2, 1, 0.1), (-1, 0, 0.05)), (2, (2, 1, 0.1), (1, 0, 0.05))]
+        middle, held = mover(1)
+        ob, mod2, tree2, cf2, df2 = scene("Share", wide, {"Mode": "Face Corners"}, middle)
+        named = tree2.nodes.new("GeometryNodeInputNamedAttribute")
+        named.data_type = "INT"
+        named.inputs["Name"].default_value = "piece_id"
+        both = tree2.nodes.new("FunctionNodeCompare")
+        both.data_type, both.operation = "INT", "GREATER_EQUAL"
+        tree2.links.new(named.outputs["Attribute"], both.inputs[0])
+        both.inputs[1].default_value = 1
+        tree2.links.new(both.outputs[0], held["node"].inputs["Selection"])
+        m = faces_of(ob)
+        top = face_at(m, 0, (0, 0, 0))
+        corners = slice(m["start"][top], m["start"][top] + m["count"][top])
+        state = {"partners": sorted(m["partner"][corners].tolist()), "centre_covered_by": int((m["c0"][corners] >= 0).sum())}
+        for move in ((0.0, 0.0, 0.0), (-0.02, 0.0, 0.0), (0.0, 0.0, 0.05)):
+            held["node"].inputs["Offset"].default_value = move
+            state[str(move)] = bool(faces_of(ob)["disconnected"][top])
+        c.check("shared_centre_slides_without_opening", state == {"partners": [1, 1, 2, 2], "centre_covered_by": 4,
+                str((0.0, 0.0, 0.0)): False, str((-0.02, 0.0, 0.0)): False, str((0.0, 0.0, 0.05)): True}, state)
+        bpy.data.objects.remove(ob)
+
+        # a piece removed after the solver, and a plain cube joined in where it was: the cube must not pass for
+        # the removed piece, so the face that touched it is open
+        def remove_and_join(tree, sock):
+            gone = tree.nodes.new("GeometryNodeDeleteGeometry")
+            tree.links.new(sock, gone.inputs["Geometry"])
+            tree.links.new(of_piece(tree, 0).outputs[0], gone.inputs["Selection"])
+            cube = tree.nodes.new("GeometryNodeMeshCube")
+            put_back = tree.nodes.new("GeometryNodeTransform")
+            put_back.inputs["Translation"].default_value = (-0.5, 0.0, 0.0)
+            tree.links.new(cube.outputs[0], put_back.inputs["Geometry"])
+            join = tree.nodes.new("GeometryNodeJoinGeometry")
+            tree.links.new(gone.outputs[0], join.inputs[0])
+            tree.links.new(put_back.outputs[0], join.inputs[0])
+            return join.outputs[0]
+        ob = T.add_object("Pair", two_boxes(0.0))
+        mod2, tree2, cf2, df2 = pipeline(ob, {"Inside Faces Only": False}, remove_and_join)
+        m = faces_of(ob)
+        face = face_at(m, 1, (0, 0, 0))
+        c.check("joined_cube_does_not_stand_in_for_a_piece", face is not None and bool(m["disconnected"][face])
+                and int(m["disconnected"].sum()) == 1 and len(m["start"]) == 12, [face, int(m["disconnected"].sum()), len(m["start"])])
+        bpy.data.objects.remove(ob)
+
+        # one of the stored attributes gone: a warning, nothing deleted
+        def drop(tree, sock):
+            rm = tree.nodes.new("GeometryNodeRemoveAttribute")
+            rm.inputs["Name"].default_value = nodes_rbd.ATTR_CONNECTED_PIECE
+            tree.links.new(sock, rm.inputs["Geometry"])
+            return rm.outputs[0]
+        def drop_and_mark(tree, sock):
+            mark = tree.nodes.new("GeometryNodeStoreNamedAttribute")
+            mark.data_type, mark.domain = "BOOLEAN", "FACE"
+            mark.inputs["Name"].default_value = "disconnected"
+            mark.inputs["Value"].default_value = True
+            tree.links.new(drop(tree, sock), mark.inputs["Geometry"])
+            return mark.outputs[0]
+        got = {}
+        for mode_name in ("Create Attribute", "Delete Connected", "Delete Disconnected"):
+            ob = T.add_object("Pair", two_boxes(0.0))
+            mod2, tree2, cf2, df2 = pipeline(ob, {"Inside Faces Only": False}, drop_and_mark, {"Mode": mode_name})
+            m = faces_of(ob)
+            warned = any("RBD Connected Faces" in w.message for w in mod2.node_warnings)
+            got[mode_name] = [len(m["start"]), m["disconnected"] is not None and bool(m["disconnected"].all()), warned]
+            bpy.data.objects.remove(ob)
+        c.check("a_missing_attribute_warns_and_changes_nothing", all(v == [12, True, True] for v in got.values()), got)
+
+        # rough cut faces (Detail): both sides are paired on their flat shape, every inside face pairs
+        for points, amplitude in ((200, 0.02), (200, 0.05)):
+            wall = T.add_object("Rough", T.box("Rough", (4.0, 0.4, 2.0), (0.0, 0.0, 1.0)))
+            mod2, tree2, n2 = chain(wall, F, CF)
+            for k, v in {"Scatter Points": points, "Detail": True, "Noise Amplitude": amplitude}.items():
+                n2[F].inputs[k].default_value = v
+            bpy.context.view_layer.update()
+            m = faces_of(wall)
+            paired = face_paired(m)
+            c.set(**{f"detail_{amplitude}_rest_distance_worst": float(m["d0"][m["paired"]].max())})
+            c.check(f"detail_{amplitude}_every_inside_face_pairs", np.array_equal(paired, m["inside"]),
+                    [int((m["inside"] & ~paired).sum()), int((paired & ~m["inside"]).sum()), int(m["inside"].sum())])
+            bpy.data.objects.remove(wall)
+    except Exception:
+        c.error()
+    c.done()
+
+
 if wanted("upgrade"):
     c = REP.case("upgrade")
     try:
