@@ -332,6 +332,11 @@ MERGE_DISTANCE = dict(name="Merge Tolerance", default=0.01, min=0.0001, soft_max
                                   "from where the simulation had it. Glue flexes a little under load: "
                                   "with a very small value hardly anything merges")
 
+REVEAL = dict(name="Show Cut Faces When They Open", default=True, options={"SKIP_SAVE"},
+              description="As RBD Disconnected Faces (Delete Connected) does in the viewport: a cut face paired by "
+                          "RBD Connected Faces stays hidden until it comes apart, then stays shown. Faces that never "
+                          "come apart are left out. On when the object has such a node")
+
 
 class _ExportBase:
     @classmethod
@@ -339,6 +344,8 @@ class _ExportBase:
         return _mesh_poll(context) and sim.is_baked(context.object)
 
     def invoke(self, context, event):
+        if hasattr(self, "reveal"):
+            self.reveal = export.wants_reveal(context.object)
         if not self.filepath:
             base = bpy.path.clean_name(context.object.name)
             folder = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else os.path.expanduser("~")
@@ -356,6 +363,17 @@ class _ExportBase:
             return {"CANCELLED"}
         self.report({"INFO"}, f"Exported {info}")
         return {"FINISHED"}
+
+
+def _report_reveal(op, context, info):
+    if not op.reveal:
+        return
+    if not export.has_pairing(context.object):
+        op.report({"WARNING"}, "No RBD Connected Faces data in the bake: every face is shown. Put RBD Connected Faces "
+                               "before the solver and bake again")
+    else:
+        op.report({"INFO"}, f"{info['faces_shown_when_they_open']} cut faces shown when they open, "
+                            f"{info['faces_never_open']} that never open left out")
 
 
 class HRBD_OT_export_alembic(_ExportBase, bpy.types.Operator, ExportHelper):
@@ -379,13 +397,15 @@ class HRBD_OT_export_fbx(_ExportBase, bpy.types.Operator, ExportHelper):
                            description="Leave the generated armature and skinned mesh in the scene")
     merge: BoolProperty(**MERGE)
     merge_distance: FloatProperty(**MERGE_DISTANCE)
+    reveal: BoolProperty(**REVEAL)
 
     def run(self, context):
         info = export.export_fbx(context, context.object, self.filepath, keep_rig=self.keep_rig, merge=self.merge,
-                                 merge_distance=self.merge_distance)
+                                 merge_distance=self.merge_distance, reveal=self.reveal)
         if self.merge:
-            self.report({"INFO"}, f"{info['pieces']} pieces on {info['bones'] - 1} bones, "
+            self.report({"INFO"}, f"{info['pieces']} pieces on {info['bones'] - 1 - info['reveal_bones']} bones, "
                                   f"{info['hidden_faces']} hidden faces removed")
+        _report_reveal(self, context, info)
         return info["file"]
 
 
@@ -401,15 +421,17 @@ class HRBD_OT_export_vat(_ExportBase, bpy.types.Operator, ExportHelper):
     ))
     merge: BoolProperty(**MERGE)
     merge_distance: FloatProperty(**MERGE_DISTANCE)
+    reveal: BoolProperty(**REVEAL)
 
     def run(self, context):
         folder = os.path.dirname(self.filepath)
         name = os.path.splitext(os.path.basename(self.filepath))[0]
         info = export.export_vat(context, context.object, folder, name, self.basis, merge=self.merge,
-                                 merge_distance=self.merge_distance)
+                                 merge_distance=self.merge_distance, reveal=self.reveal)
         if self.merge:
             self.report({"INFO"}, f"{info['pieces']} pieces in {info['piece_count']} texture columns, "
                                   f"{info['hidden_faces']} hidden faces removed")
+        _report_reveal(self, context, info)
         return info["json"]
 
 

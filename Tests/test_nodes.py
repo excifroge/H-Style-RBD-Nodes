@@ -1,6 +1,7 @@
 """Headless checks of the RBD nodes (the H-Style node groups).
 Run: blender --background --factory-startup --python-exit-code 1 --python Tests/test_nodes.py -- <out_dir> [case ...]
 """
+import json
 import os
 import sys
 
@@ -1057,7 +1058,8 @@ if wanted("faces"):
                 and outs == ["Geometry", "Constraint Geometry", "Proxy Geometry"], [ins, outs])
         ins, outs = interface(nodes_rbd.disconnected_faces())
         c.check("disconnected_faces_interface", ins == ["Geometry", "Selection", "Distance Threshold", "Mode",
-                                                        "Disconnected Attribute"] and outs == ["Geometry"], [ins, outs])
+                                                        "Disconnected Attribute", "Constant Topology"]
+                and outs == ["Geometry"], [ins, outs])
 
         # a glass pane hit by a ball, as in Examples/04_glass, but with glue that holds where the ball did not pass
         pane = T.add_object("Glass", T.box("Glass", (3.0, 0.05, 2.0), (0.0, 0.0, 1.0)))
@@ -1166,6 +1168,7 @@ if wanted("faces"):
                 [len(left_connected), len(left_disconnected), len(ids)])
 
         # Alembic takes what the viewport shows, frame by frame: the faces appear in the file as they do here
+        # (hidden ones are in the file too, shrunk to a point: see the case cut_faces_export)
         from Extension import export
         n[DF].inputs["Mode"].default_value = "Delete Connected"
         shown = {}
@@ -1180,7 +1183,7 @@ if wanted("faces"):
         in_file = {}
         for frame in (1, 60):
             bpy.context.scene.frame_set(frame)
-            in_file[frame] = len(abc.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.polygons)
+            in_file[frame] = int(sum(p.area > 1e-12 for p in abc.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.polygons))
         bpy.data.objects.remove(abc)
         c.check("alembic_carries_the_faces", in_file == shown and shown[1] < shown[60], [shown, in_file])
 
@@ -1421,6 +1424,332 @@ if wanted("faces"):
         c.error()
     c.done()
 
+
+# ---------------------------------------------------------------- the cut faces in the three exports
+def face_table(ob):
+    """The evaluated faces of `ob` as numpy: centre, area, material name, the test's face number (fid), whether
+    the face is paired / marked disconnected, the corner normals and where each face's corners start."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    oe = ob.evaluated_get(dg)
+    me = oe.to_mesh()
+    nf, nl = len(me.polygons), len(me.loops)
+    t = {"centre": np.empty(nf * 3, np.float32), "area": np.empty(nf, np.float32), "mat": np.empty(nf, np.int32),
+         "start": np.empty(nf, np.int32), "count": np.empty(nf, np.int32), "normal": np.empty(nl * 3, np.float32),
+         "verts": len(me.vertices), "vert": np.empty(nl, np.int32)}
+    me.polygons.foreach_get("center", t["centre"])
+    me.polygons.foreach_get("area", t["area"])
+    me.polygons.foreach_get("material_index", t["mat"])
+    me.polygons.foreach_get("loop_start", t["start"])
+    me.polygons.foreach_get("loop_total", t["count"])
+    me.loops.foreach_get("vertex_index", t["vert"])
+    me.corner_normals.foreach_get("vector", t["normal"])
+    t["centre"], t["normal"] = t["centre"].reshape(-1, 3).astype(np.float64), t["normal"].reshape(-1, 3)
+    names = [m.name.split(".")[0] if m is not None else "" for m in me.materials]   # an importer may add .001
+    t["name"] = np.array([names[i] if i < len(names) else "" for i in t["mat"].tolist()], dtype=object)
+    for key, name, n, dtype in (("fid", "test_fid", nf, np.int32), ("disconnected", "disconnected", nf, bool),
+                                ("paired_corner", nodes_rbd.ATTR_CONNECTED, nl, bool)):
+        a = me.attributes.get(name)
+        t[key] = None
+        if a is not None:
+            t[key] = np.empty(n, dtype)
+            a.data.foreach_get("value", t[key])
+    t["paired"] = np.logical_and.reduceat(t["paired_corner"], t["start"]) if t["paired_corner"] is not None and nf else None
+    oe.to_mesh_clear()
+    return t
+
+
+def same_faces(want_centre, want_name, got_centre, got_name):
+    """Two sets of faces matched by their centres: (count difference, largest distance either way, faces whose
+    nearest partner has another material)."""
+    from mathutils import kdtree
+
+    def tree(points):
+        kd = kdtree.KDTree(len(points))
+        for i, p in enumerate(points):
+            kd.insert(p, i)
+        kd.balance()
+        return kd
+    if len(want_centre) == 0 or len(got_centre) == 0:
+        return abs(len(want_centre) - len(got_centre)), 0.0, 0
+    kw, kg = tree(want_centre), tree(got_centre)
+    far, wrong = 0.0, 0
+    for i, p in enumerate(want_centre):
+        _, j, d = kg.find(p)
+        far = max(far, d)
+        wrong += want_name[i] != got_name[j]
+    for p in got_centre:
+        far = max(far, kw.find(p)[2])
+    return abs(len(want_centre) - len(got_centre)), far, wrong
+
+
+if wanted("cut_faces_export"):
+    c = REP.case("cut_faces_export")
+    try:
+        import time
+        from Extension import export
+        fresh(60)
+        scene = bpy.context.scene
+        # the glass pane of the faces case (four faces there part and close again), with an outer and an inside
+        # material; names without spaces, which Alembic face sets keep as they are
+        pane = T.add_object("Glass", T.box("Glass", (3.0, 0.05, 2.0), (0.0, 0.0, 1.0)))
+        outer, inner = bpy.data.materials.new("GlassOuter"), bpy.data.materials.new("GlassInner")
+        pane.data.materials.append(outer)
+        mod, tree, n = chain(pane, F, CF, S, DF)
+        fid = tree.nodes.new("GeometryNodeStoreNamedAttribute")
+        fid.data_type, fid.domain = "INT", "FACE"
+        fid.inputs["Name"].default_value = "test_fid"
+        tree.links.new(tree.nodes.new("GeometryNodeInputIndex").outputs[0], fid.inputs["Value"])
+        tree.links.new(n[F].outputs["Geometry"], fid.inputs["Geometry"])
+        tree.links.new(fid.outputs["Geometry"], n[CF].inputs["Geometry"])
+        for name, v in {"Material Type": "Glass", "Impact Point": (0.3, 0.0, 1.2), "Radial Crack Number": 16,
+                        "Concentric Crack Number": 6, "Impact Spread": 2.2, "Primary Strength": 1.0,
+                        "Strength Variance": 0.6, "Assign Inside Material": True, "Inside Material": inner}.items():
+            n[F].inputs[name].default_value = v
+        n[S].inputs["End Frame"].default_value = 60
+        n[S].inputs["Start Asleep"].default_value = True
+        col = bpy.data.collections.new("Colliders")
+        scene.collection.children.link(col)
+        ball = bpy.data.objects.new("Ball", T.icosphere("Ball", 0.22))
+        col.objects.link(ball)
+        ball.location = (0.3, -6.0, 1.2)
+        ball.keyframe_insert("location", frame=1)
+        ball.location = (0.3, 6.0, 1.2)
+        ball.keyframe_insert("location", frame=16)
+        n[S].inputs["Collision Objects"].default_value = col
+        CT = n[DF].inputs["Constant Topology"]
+        c.check("constant_topology_off_by_default", CT.default_value is False)
+        sim.bake_many(bpy.context, [pane])
+        cache, rest_ob, pieces, frames, start = sim.cache_info(pane)[:5]
+
+        # ---- what the viewport says, frame by frame (Create Attribute): the reference for everything below
+        n[DF].inputs["Mode"].default_value = "Create Attribute"
+        hist, every = [], []
+        for k in range(frames):
+            scene.frame_set(start + k)
+            t = face_table(pane)
+            hist.append(t["disconnected"])
+            every.append(t)
+        hist = np.array(hist)
+        paired = every[0]["paired"]
+        nf = len(paired)
+        first = np.where(hist.any(0), hist.argmax(0), frames)
+        opens_want = np.where(paired, first, 0)
+        reclosed = int((paired & (hist[:-1] & ~hist[1:]).any(0)).sum())
+        never = paired & ~hist.any(0)
+        c.set(faces=nf, paired_faces=int(paired.sum()), never_apart=int(never.sum()), faces_that_close_again=reclosed,
+              materials=sorted(set(every[0]["name"].tolist())))
+        c.check("both_materials_on_the_pieces", sorted(set(every[0]["name"].tolist())) == ["GlassInner", "GlassOuter"])
+
+        # ---- Constant Topology in the viewport: the faces Delete ... leaves, drawn the same; the others shrunk
+        def by_fid(t, which):
+            """centres, materials and corner normals of the faces `which`, ordered by fid"""
+            idx = np.flatnonzero(which)
+            idx = idx[np.argsort(t["fid"][idx])]
+            corners = np.concatenate([np.arange(t["start"][i], t["start"][i] + t["count"][i]) for i in idx]) if len(idx) else np.zeros(0, int)
+            return t["fid"][idx], t["centre"][idx], t["name"][idx], t["normal"][corners]
+        topo, problems, worst_pos, worst_angle = set(), [], 0.0, 0.0
+        for mode_name in ("Delete Connected", "Delete Disconnected"):
+            n[DF].inputs["Mode"].default_value = mode_name
+            for k in (0, 8, 16, 30, frames - 1):
+                scene.frame_set(start + k)
+                CT.default_value = False
+                ref = face_table(pane)
+                CT.default_value = True
+                got = face_table(pane)
+                topo.add((len(got["area"]), got["verts"], got["vert"].tobytes()))
+                shown = got["area"] > 1e-12
+                f_ref, c_ref, n_ref, nrm_ref = by_fid(ref, np.ones(len(ref["area"]), bool))
+                f_got, c_got, n_got, nrm_got = by_fid(got, shown)
+                if not np.array_equal(f_ref, f_got) or list(n_ref) != list(n_got):
+                    problems.append([mode_name, k, len(f_ref), len(f_got)])
+                    continue
+                worst_pos = max(worst_pos, float(np.abs(c_ref - c_got).max()))
+                cos = np.clip(np.sum(nrm_ref * nrm_got, axis=1), -1.0, 1.0)
+                worst_angle = max(worst_angle, float(np.degrees(np.arccos(cos)).max()))
+                if int((~shown).sum()) != len(paired) - len(f_ref) or float(got["area"][~shown].max(initial=0.0)) > 0.0:
+                    problems.append([mode_name, k, "hidden faces", int((~shown).sum())])
+        CT.default_value = False
+        c.set(constant_topology_worst_position=worst_pos, constant_topology_worst_normal_degrees=round(worst_angle, 4))
+        c.check("constant_topology_draws_what_delete_draws", not problems and worst_pos < 1e-6, problems)
+        c.check("constant_topology_keeps_the_shading", worst_angle < 0.5, worst_angle)
+        c.check("constant_topology_is_one_topology", len(topo) == 1, [x[:2] for x in topo])
+        n[DF].inputs["Mode"].default_value = "Create Attribute"
+        scene.frame_set(start + 30)
+        a = face_table(pane)
+        CT.default_value = True
+        b = face_table(pane)
+        CT.default_value = False
+        c.check("constant_topology_leaves_create_attribute_alone", np.array_equal(a["centre"], b["centre"])
+                and a["verts"] == b["verts"] and np.array_equal(a["disconnected"], b["disconnected"]))
+
+        # ---- Alembic: every frame read back against the viewport (Delete Connected): faces and their materials
+        n[DF].inputs["Mode"].default_value = "Delete Connected"
+        path = os.path.join(OUT, "cut_faces.abc")
+        counts = T.datablock_counts()
+        t0 = time.perf_counter()
+        info = export.export_alembic(bpy.context, pane, path)
+        c.set(alembic_seconds=round(time.perf_counter() - t0, 2), alembic_mb=round(os.path.getsize(path) / 1e6, 2))
+        c.check("alembic_uses_constant_topology_and_puts_it_back", info["constant_topology_nodes"] == 1
+                and CT.default_value is False and T.datablock_counts() == counts, info)
+        before = set(bpy.data.objects)
+        bpy.ops.wm.alembic_import(filepath=path, set_frame_range=False, as_background_job=False)
+        abc = next(o for o in bpy.data.objects if o not in before and o.type == "MESH")
+        bad, far, sizes, finite = [], 0.0, set(), True
+        for k in range(frames):
+            scene.frame_set(start + k)
+            ref, got = face_table(pane), face_table(abc)
+            sizes.add(len(got["area"]))
+            finite = finite and bool(np.isfinite(got["normal"]).all())
+            shown = got["area"] > 1e-12
+            diff, d, wrong = same_faces(ref["centre"], ref["name"], got["centre"][shown], got["name"][shown])
+            far = max(far, d)
+            if diff or wrong:
+                bad.append([k, diff, wrong])
+        bpy.data.batch_remove([o for o in bpy.data.objects if o not in before])
+        c.set(alembic_faces_in_file=sorted(sizes), alembic_worst_distance=far)
+        c.check("alembic_faces_and_materials_on_every_frame", not bad and far < 1e-5, bad[:5])
+        c.check("alembic_is_one_topology", len(sizes) == 1, sorted(sizes))
+        c.check("alembic_normals_finite", finite)
+
+        # ---- when each face opens, for FBX and VAT: the node's own answer, frame by frame
+        t0 = time.perf_counter()
+        counts = T.datablock_counts()
+        rv = export.Reveal(bpy.context, pane)
+        c.set(reveal_seconds=round(time.perf_counter() - t0, 3), reveal=rv.summary())
+        c.check("reveal_leaves_nothing", T.datablock_counts() == counts,
+                {k: v - counts[k] for k, v in T.datablock_counts().items() if v != counts[k]})
+        c.check("reveal_is_the_first_frame_apart", np.array_equal(rv.opens, opens_want),
+                int((rv.opens != opens_want).sum()))
+        c.check("reveal_counts_faces_that_close_again", rv.reclosed == reclosed and reclosed > 0, [rv.reclosed, reclosed])
+        c.check("follows_the_viewport", export.wants_reveal(pane))
+        n[DF].inputs["Mode"].default_value = "Create Attribute"
+        c.check("not_without_delete_connected", not export.wants_reveal(pane))
+        n[DF].inputs["Mode"].default_value = "Delete Connected"
+        n[DF].inputs["Distance Threshold"].default_value = 0.02
+        c.check("threshold_from_the_node", abs(export.Reveal(bpy.context, pane).threshold - 0.02) < 1e-9)
+        n[DF].inputs["Distance Threshold"].default_value = 0.002
+        # what an export must show on cache frame k: unpaired faces, and paired ones from the frame they first open
+        def expected(k, dropped=None):
+            t = every[k]
+            keep = ~paired | (first <= k)
+            if dropped is not None:
+                keep &= ~dropped
+            return t["centre"][keep], t["name"][keep]
+
+        # ---- FBX: a bone per piece and frame of opening, scaled from 0 to 1
+        def fbx_faces(path, check_every, dropped=None):
+            before = set(bpy.data.objects)
+            bpy.ops.import_scene.fbx(filepath=path, anim_offset=0.0)
+            mesh = next(o for o in bpy.data.objects if o not in before and o.type == "MESH")
+            arm = next(o for o in bpy.data.objects if o not in before and o.type == "ARMATURE")
+            out = {"bones": [b.name for b in arm.data.bones], "groups": [len(v.groups) for v in mesh.data.vertices],
+                   "faces": len(mesh.data.polygons), "bad": [], "far": 0.0}
+            for k in check_every:
+                scene.frame_set(start + k)
+                got = face_table(mesh)
+                shown = got["area"] > 1e-10
+                want_c, want_n = expected(k, dropped)
+                diff, d, wrong = same_faces(want_c, want_n, got["centre"][shown], got["name"][shown])
+                out["far"] = max(out["far"], d)
+                if diff or wrong or float(got["area"][~shown].max(initial=0.0)) > 1e-10:
+                    out["bad"].append([k, diff, wrong])
+            bpy.data.batch_remove([o for o in bpy.data.objects if o not in before])
+            return out
+        path = os.path.join(OUT, "cut_faces.fbx")
+        counts = T.datablock_counts()
+        t0 = time.perf_counter()
+        info = export.export_fbx(bpy.context, pane, path)
+        c.set(fbx_seconds=round(time.perf_counter() - t0, 2), fbx_bones=info["bones"], fbx_reveal_bones=info["reveal_bones"])
+        c.check("fbx_leaves_nothing", T.datablock_counts() == counts)
+        got = fbx_faces(path, range(frames))
+        late = paired & (first > 0) & (first < frames)
+        named = [b for b in got["bones"] if "_opens_" in b]
+        c.check("fbx_one_bone_per_piece_and_frame", info["bones"] == pieces + 1 + info["reveal_bones"] == len(got["bones"])
+                and len(named) == info["reveal_bones"] > 0 and all(int(b.split("_")[-1]) in set(first[late].tolist()) for b in named),
+                [info["bones"], len(got["bones"]), len(named)])
+        c.check("fbx_every_vertex_on_one_bone", set(got["groups"]) == {1}, sorted(set(got["groups"])))
+        c.check("fbx_faces_that_never_open_left_out", got["faces"] == nf - int(never.sum()) and info["faces_never_open"] == int(never.sum()),
+                [got["faces"], nf, int(never.sum())])
+        c.set(fbx_worst_distance=got["far"])
+        c.check("fbx_shows_each_face_from_its_frame", not got["bad"] and got["far"] < 1e-4, got["bad"][:5])
+        info = export.export_fbx(bpy.context, pane, os.path.join(OUT, "cut_faces_all.fbx"), reveal=False)
+        c.check("fbx_without_reveal_has_every_face", info["bones"] == pieces + 1 and info["reveal_bones"] == 0, info["bones"])
+        path = os.path.join(OUT, "cut_faces_merged.fbx")
+        info = export.export_fbx(bpy.context, pane, path, merge=True, merge_distance=0.01)
+        # merged pieces move as one within the tolerance (1 cm), so the cut faces between them are dropped, also
+        # those that part by more than the 2 mm of the node: the gap they would show is not in the export
+        inner = export.Merged(pane, 0.01).hidden
+        got_m = fbx_faces(path, (0, 16, frames - 1), inner)
+        c.set(fbx_merged_bones=info["bones"], fbx_merged_worst_distance=got_m["far"],
+              merged_faces_dropped=int(inner.sum()), merged_dropped_faces_that_open=int((inner & paired & (first < frames)).sum()))
+        c.check("fbx_merged_shows_the_same_faces", not got_m["bad"] and got_m["far"] < 0.0102,
+                [got_m["bad"][:3], got_m["far"]])
+
+        # ---- VAT: v of the lookup UV = -frame on the faces shown from that frame; the shader's rule, redone here
+        counts = T.datablock_counts()
+        info = export.export_vat(bpy.context, pane, OUT, "cut_faces_vat", "BLENDER")
+        c.check("vat_leaves_nothing", T.datablock_counts() == counts)
+        with open(info["json"], encoding="utf-8") as fh:
+            meta = json.load(fh)
+        c.check("vat_json_counts", meta["cut_faces_shown_when_they_open"] == int(late.sum())
+                and meta["cut_faces_left_out"] == int(never.sum()) and "-k" in meta["lookup_uv_layer"],
+                [meta["cut_faces_shown_when_they_open"], meta["cut_faces_left_out"]])
+        w, h = meta["width"], meta["height"]
+
+        def load(name):
+            img = bpy.data.images.load(os.path.join(OUT, name))
+            img.colorspace_settings.name = "Non-Color"
+            a = np.empty(w * h * 4, np.float32)
+            img.pixels.foreach_get(a)
+            bpy.data.images.remove(img)
+            return a.reshape(h, w, 4)
+        tp, tr = load(meta["position_texture"]["file"]), load(meta["rotation_texture"]["file"])
+        before = set(bpy.data.objects)
+        bpy.ops.import_scene.fbx(filepath=os.path.join(OUT, meta["mesh_file"]))
+        mesh = next(o for o in bpy.data.objects if o not in before and o.type == "MESH")
+        tab = face_table(mesh)
+        luv = np.empty(len(mesh.data.loops) * 2, np.float32)
+        mesh.data.uv_layers["VAT"].uv.foreach_get("vector", luv)
+        luv = luv.reshape(-1, 2)
+        co = np.empty(len(mesh.data.vertices) * 3, np.float32)
+        mesh.data.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        bpy.data.batch_remove([o for o in bpy.data.objects if o not in before])
+        face_of = np.repeat(np.arange(len(tab["area"])), tab["count"])
+        v_min = np.minimum.reduceat(luv[:, 1], tab["start"])
+        v_max = np.maximum.reduceat(luv[:, 1], tab["start"])
+        column = np.floor(luv[:, 0] * w).astype(int)
+        real = np.minimum.reduceat(column, tab["start"]) != meta["static_column"]      # not the bounds triangles
+        c.check("vat_v_is_one_value_per_face", bool((v_min == v_max).all()))
+        values = sorted(set(np.round(-v_min[v_min < 0]).astype(int).tolist()))
+        c.check("vat_v_is_minus_the_frame", bool(np.all((v_min == 0.5) | ((v_min < 0) & (v_min == np.round(v_min)))))
+                and set(values) == set(first[late].tolist()) and int((v_min < 0).sum()) == int(late.sum()),
+                [values[:8], int((v_min < 0).sum()), int(late.sum())])
+        c.check("vat_faces_that_never_open_left_out", int(real.sum()) == nf - int(never.sum()), [int(real.sum()), nf])
+        bad, far = [], 0.0
+        pivot_rest = tp[meta["pivot_row"], column, :3]
+        for k in range(frames):
+            q = tr[k, column][:, [3, 0, 1, 2]]
+            # the corners of the mesh, decoded as HStyleRbdVAT does (vertex position per corner)
+            p = tp[k, column, :3] + T.qrot(q, co[tab["vert"]] - pivot_rest)
+            centre = np.add.reduceat(p, tab["start"]) / tab["count"][:, None]
+            hidden = (v_min < 0) & (k < -v_min)                 # HStyleRbdHideFace in HStyleRbdVAT.hlsl
+            keep = real & ~hidden
+            want_c, want_n = expected(k)
+            diff, d, wrong = same_faces(want_c, want_n, centre[keep], tab["name"][keep])
+            far = max(far, d)
+            if diff or wrong:
+                bad.append([k, diff, wrong])
+        c.set(vat_worst_distance=far)
+        c.check("vat_shows_each_face_from_its_frame", not bad and far < 1e-3, bad[:5])
+        # the URP shader hides the faces in all three passes, with the same rule
+        shader = open(os.path.join(T.ROOT, "Unity", "HStyleRbdVAT_URP.shader"), encoding="utf-8").read()
+        passes = shader.split("Pass\n")[1:]
+        c.check("unity_shader_hides_in_every_pass", len(passes) == 3 and all("HStyleRbdHideFace(" in p for p in passes),
+                [p.count("HStyleRbdHideFace(") for p in passes])
+    except Exception:
+        c.error()
+    c.done()
 
 if wanted("upgrade"):
     c = REP.case("upgrade")

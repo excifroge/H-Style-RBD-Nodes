@@ -13,6 +13,7 @@
 //
 // Auto Play loops the clip: the last frame is held for one frame, then it jumps back to the first.
 // Destruction is a one-shot effect; drive _Frame yourself (Auto Play off) for anything else.
+// Cut faces exported with "Show Cut Faces When They Open" stay hidden until their frame, in all three passes.
 Shader "H-Style RBD Nodes/VAT Simple (URP)"
 {
     Properties
@@ -54,11 +55,15 @@ Shader "H-Style RBD Nodes/VAT Simple (URP)"
         UNITY_VERTEX_INPUT_INSTANCE_ID
     };
 
+    float HStyleRbdFrame()
+    {
+        return _AutoPlay > 0.5 ? fmod(_Time.y * _Fps, max(_FrameCount, 1.0)) : _Frame;
+    }
+
     void HStyleRbdVertex(Attributes input, out float3 positionOS, out float3 normalOS)
     {
-        float frame = _AutoPlay > 0.5 ? fmod(_Time.y * _Fps, max(_FrameCount, 1.0)) : _Frame;
         float4 rotation;
-        HStyleRbdVAT(input.positionOS.xyz, input.normalOS, input.uvLookup.x, frame,
+        HStyleRbdVAT(input.positionOS.xyz, input.normalOS, input.uvLookup.x, HStyleRbdFrame(),
                    _PosTex, _RotTex, hrbd_point_clamp_sampler,
                    _VatSize.xy, _FrameCount, _PivotRow, positionOS, normalOS, rotation);
     }
@@ -96,7 +101,7 @@ Shader "H-Style RBD Nodes/VAT Simple (URP)"
                 float3 positionOS, normalOS;
                 HStyleRbdVertex(input, positionOS, normalOS);
                 output.positionWS = TransformObjectToWorld(positionOS);
-                output.positionCS = TransformWorldToHClip(output.positionWS);
+                output.positionCS = HStyleRbdHideFace(TransformWorldToHClip(output.positionWS), input.uvLookup.y, HStyleRbdFrame());
                 output.normalWS = TransformObjectToWorldNormal(normalOS);
                 return output;
             }
@@ -148,7 +153,7 @@ Shader "H-Style RBD Nodes/VAT Simple (URP)"
                 #else
                     positionCS.z = max(positionCS.z, positionCS.w * UNITY_NEAR_CLIP_VALUE);
                 #endif
-                return positionCS;
+                return HStyleRbdHideFace(positionCS, input.uvLookup.y, HStyleRbdFrame());
             }
 
             half4 frag() : SV_Target { return 0; }
@@ -172,7 +177,7 @@ Shader "H-Style RBD Nodes/VAT Simple (URP)"
                 UNITY_SETUP_INSTANCE_ID(input);
                 float3 positionOS, normalOS;
                 HStyleRbdVertex(input, positionOS, normalOS);
-                return TransformObjectToHClip(positionOS);
+                return HStyleRbdHideFace(TransformObjectToHClip(positionOS), input.uvLookup.y, HStyleRbdFrame());
             }
 
             half4 frag() : SV_Target { return 0; }

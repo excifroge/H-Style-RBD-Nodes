@@ -7,7 +7,7 @@
       "id": "h_style_rbd_nodes",
       "name": "H-Style RBD Nodes",
       "tagline": "Fracture, bake and export rigid body destruction for game VFX",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "type": "add-on",
       "maintainer": "Excifroge",
       "license": [
@@ -27,8 +27,8 @@
         "Game Engine"
       ],
       "archive_url": "./h_style_rbd_nodes.zip",
-      "archive_size": 97027,
-      "archive_hash": "sha256:e6fbd1f54a6e94b8860e29a6c4ff7cd28767f74e346650ea96906e7171255df4"
+      "archive_size": 102654,
+      "archive_hash": "sha256:4bbce4fbf198309ac937f6530e0d30e5c338d2be0e7808013072dc8a47318e25"
     }
   ]
 }

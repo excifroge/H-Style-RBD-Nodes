@@ -236,6 +236,13 @@ ZH = {
         '创建属性：标记已经分开的面。删除相连的面：删掉仍然贴在一起的面，让没碎开的部分看起来完整（玻璃）。删除分开的面：删掉已经分开的面',
     'Disconnected Attribute': '分开属性',
     'Boolean face attribute, true on the faces that were paired and have come apart': '布尔型面属性，在配对过、现在已经分开的面上为真',
+    'Constant Topology': '拓扑不变',
+    'Delete modes: shrink the faces to a point instead of deleting them, so the mesh has the same faces on every frame. An Alembic file needs that to keep the material of a face that appears later. Export Alembic turns it on by itself while it writes':
+        '删除模式：不删掉面，而是把面缩成一个点，让网格每一帧的面都一样。Alembic 文件需要这样，后出现的面才能保住自己的材质。导出 Alembic 时会在写文件期间自动打开它',
+    # exports
+    'Show Cut Faces When They Open': '裂开时才显示切面',
+    'As RBD Disconnected Faces (Delete Connected) does in the viewport: a cut face paired by RBD Connected Faces stays hidden until it comes apart, then stays shown. Faces that never come apart are left out. On when the object has such a node':
+        '和视图里的 RBD Disconnected Faces（删除相连的面）一样：被 RBD Connected Faces 配对的切面在分开之前一直隐藏，分开之后一直显示。始终没分开的面不导出。物体上有这样的节点时默认打开',
 }
 
 # interface text that reads the same in every language

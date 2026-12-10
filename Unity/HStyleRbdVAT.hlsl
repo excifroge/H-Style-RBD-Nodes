@@ -6,6 +6,7 @@
 //   rotation texture : RGBA = quaternion xyzw, rotation relative to the rest pose
 //   row k            : frame k.  Row _PivotRow holds the rest pivots.
 //   lookup UV        : x = (piece + 0.5) / texture width   (the mesh UV layer named "VAT")
+//                      y = 0.5, or -k on a cut face that is hidden before frame k (see HStyleRbdHideFace)
 //
 // Texture import: no sRGB, no mip maps, no compression, point filter, clamp.
 // Values for the material come from the .json written next to the textures:
@@ -16,8 +17,10 @@
 //   HStyleRbdVAT(positionOS, normalOS, uvVAT.x, frame, _PosTex, _RotTex, sampler_PosTex,
 //              _VatSize, _FrameCount, _PivotRow, positionOS, normalOS, rotation);
 //   tangentOS.xyz = HStyleRbdRotate(rotation, tangentOS.xyz);   // only needed with normal maps
+//   ... positionCS = TransformObjectToHClip(positionOS) ...
+//   positionCS = HStyleRbdHideFace(positionCS, uvVAT.y, frame);  // cut faces that have not opened yet
 //
-// The same function must run in every pass that draws the mesh (shadow caster, depth, motion vectors).
+// The same functions must run in every pass that draws the mesh (shadow caster, depth, motion vectors).
 // Set the renderer bounds from animation_bounds_min / max in the .json, or the mesh gets culled.
 
 #ifndef HSTYLE_RBD_VAT_INCLUDED
@@ -58,6 +61,15 @@ void HStyleRbdVAT(float3 positionOS, float3 normalOS, float lookupU, float frame
     outPositionOS = pivot + HStyleRbdRotate(q, positionOS - pivotRest);
     outNormalOS = HStyleRbdRotate(q, normalOS);
     outRotation = q;   // rotate tangent.xyz with HStyleRbdRotate(outRotation, tangentOS.xyz) for normal maps
+}
+
+// Cut faces that are shown from the frame they come apart on (lookup UV y = -k: hidden before frame k). Pass the
+// clip-space position and the same frame as above; a hidden vertex is moved out of view, and since every corner
+// of such a face has the same k, the whole triangle is outside and is not drawn. Exports without such faces have
+// y = 0.5 everywhere, and nothing is hidden.
+float4 HStyleRbdHideFace(float4 positionCS, float lookupV, float frame)
+{
+    return (lookupV < 0.0 && frame < -lookupV) ? float4(2.0, 2.0, 2.0, 1.0) : positionCS;
 }
 
 #endif

@@ -637,7 +637,7 @@ KIND_DISCONNECTED_FACES = "disconnected_faces"
 CONNECTED_FACES = "RBD Connected Faces"
 DISCONNECTED_FACES = "RBD Disconnected Faces"
 CONNECTED_FACES_VERSION = 1
-DISCONNECTED_FACES_VERSION = 1
+DISCONNECTED_FACES_VERSION = 2   # 2: Constant Topology
 # Written by RBD Connected Faces, read by RBD Disconnected Faces.
 # On every face corner: a flag of its own says which corners are paired (Join Geometry fills a missing integer
 # with 0, which is a valid piece number), the piece the corner touches, and two distances at rest.
@@ -650,6 +650,7 @@ ATTR_CONNECTED_CENTRE = "rbd_connected_centre"  # float, face corner: the face c
 # this number, never by piece_id: geometry joined in later has 0 here and cannot pose as a piece.
 ATTR_CONNECTED_TARGET = "rbd_connected_target"
 FACE_MODES = ("Faces", "Face Corners")
+DISTANCE_THRESHOLD = 0.002   # default of RBD Disconnected Faces; the FBX / VAT exports use it without such a node
 DISCONNECT_MODES = ("Create Attribute", "Delete Connected", "Delete Disconnected")
 
 
@@ -853,7 +854,7 @@ def build_disconnected_faces():
     b = Builder(DISCONNECTED_FACES, KIND_DISCONNECTED_FACES, DISCONNECTED_FACES_VERSION, modifier=False)
     geo = b.input("Geometry", "geo", desc="The pieces as the RBD Bullet Solver plays them")
     selection = b.input("Selection", "bool", True, desc="The faces to look at. Their partners are always found in the whole geometry")
-    threshold = b.input("Distance Threshold", "float", 0.002, min=0.0, subtype="DISTANCE",
+    threshold = b.input("Distance Threshold", "float", DISTANCE_THRESHOLD, min=0.0, subtype="DISTANCE",
                         desc="A face has come apart once one of its corners, or its centre, is this much further from its "
                              "partner than at rest (Blender units, in the object's own space). Glue lets pieces move a little: with "
                              "too small a value, cracks flicker on pieces that stay together")
@@ -864,6 +865,11 @@ def build_disconnected_faces():
     _single(b, "Mode")
     name = b.input("Disconnected Attribute", "str", "disconnected",
                    desc="Boolean face attribute, true on the faces that were paired and have come apart")
+    constant = b.input("Constant Topology", "bool", False,
+                       desc="Delete modes: shrink the faces to a point instead of deleting them, so the mesh has the "
+                            "same faces on every frame. An Alembic file needs that to keep the material of a face that "
+                            "appears later. Export Alembic turns it on by itself while it writes")
+    _single(b, "Constant Topology")
 
     lacking = None
     for attr, data_type, domain in ((ATTR_CONNECTED, "BOOLEAN", "CORNER"), (ATTR_CONNECTED_PIECE, "INT", "CORNER"),
@@ -886,13 +892,26 @@ def build_disconnected_faces():
     left_centre = b.bmath("OR", b.bmath("NOT", centre_found),
                           b.cmp("GREATER_THAN", b.math("SUBTRACT", centre_d, centre_rest), threshold))
     centre_apart = b.bmath("AND", _any_corner(b, covering), _all_corners(b, b.bmath("OR", b.bmath("NOT", covering), left_centre)))
-    paired = b.bmath("AND", _all_corners(b, paired_corner), _on_faces(b, "BOOLEAN", selection))
+    every_corner_paired = _all_corners(b, paired_corner)
+    paired = b.bmath("AND", every_corner_paired, _on_faces(b, "BOOLEAN", selection))
     apart = b.bmath("OR", _any_corner(b, b.bmath("AND", paired_corner, corner_apart)), centre_apart)
     connected = b.bmath("AND", paired, b.bmath("NOT", apart))
     disconnected = b.bmath("AND", paired, apart)
 
     def delete(which):
-        return b.node("GeometryNodeDeleteGeometry", {"Geometry": geo, "Selection": which}, domain="FACE").o
+        gone = b.node("GeometryNodeDeleteGeometry", {"Geometry": geo, "Selection": which}, domain="FACE").o
+        # Constant Topology: every face that may ever be hidden gets points of its own (all its edges split), and
+        # the hidden ones are shrunk to their centre, where they have no area and are never drawn. "May ever be
+        # hidden" is every paired face, whatever Selection says: Selection may change from frame to frame, the
+        # pairing does not, so the faces and points are the same on every frame.
+        g, face = b.capture(geo, "FACE", hide=("BOOLEAN", which), split=("BOOLEAN", every_corner_paired))
+        # the shading as it was: a split corner would otherwise lose the smoothing it shared with its neighbours
+        g, corner = b.capture(g, "CORNER", n=("VECTOR", b.node("GeometryNodeInputNormal")["Normal"]))
+        g = b.node("GeometryNodeSplitEdges", {"Mesh": g, "Selection": face["split"]}).o
+        g = b.node("GeometryNodeSetMeshNormal", {"Mesh": g, "Custom Normal": corner["n"]},
+                   mode="TANGENT_SPACE", domain="CORNER").o
+        g = b.set_pos(g, position=_on_faces(b, "FLOAT_VECTOR", b.pos()), selection=face["hide"])
+        return b.switch("GEOMETRY", constant, gone, g)
     out = mode("GEOMETRY", {"Create Attribute": b.store(geo, name, "BOOLEAN", "FACE", disconnected),
                             "Delete Connected": delete(connected), "Delete Disconnected": delete(disconnected)})
     # nothing to compare: the geometry as it came, also an attribute of that name it may already carry

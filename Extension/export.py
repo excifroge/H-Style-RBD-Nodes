@@ -12,7 +12,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
 
-from . import sim
+from . import graph, nodes_rbd, sim
+from .nodekit import find_group
 
 VAT_SCHEMA = "hrbd_vat_1"
 # The shader and the scripts that read a VAT export in Unity are not part of the extension (an extension
@@ -116,18 +117,183 @@ class Merged:
         ids = np.zeros(len(me.vertices), np.int32)
         me.attributes["piece_id"].data.foreach_get("value", ids)
         me.attributes["piece_id"].data.foreach_set("value", self.group[ids])
-        if self.hidden.any():
-            import bmesh
-            bm = bmesh.new()
-            bm.from_mesh(me)
-            bm.faces.ensure_lookup_table()
-            bmesh.ops.delete(bm, geom=[bm.faces[i] for i in np.flatnonzero(self.hidden).tolist()], context="FACES")
-            bm.to_mesh(me)
-            bm.free()
+        _delete_faces(me, self.hidden)
 
 
-def _world_rest_mesh(ob, name, with_color=True, merged=None):
-    """Copy of the frozen pieces placed where the object stood at bake time, plus per-vertex piece ids.
+def _delete_faces(me, which):
+    """Remove the faces where `which` (bool per face) is true. Face attributes of the others stay with them."""
+    if not which.any():
+        return
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.faces.ensure_lookup_table()
+    bmesh.ops.delete(bm, geom=[bm.faces[i] for i in np.flatnonzero(which).tolist()], context="FACES")
+    bm.to_mesh(me)
+    bm.free()
+
+
+def _face_ints(me, name):
+    values = np.zeros(len(me.polygons), np.int32)
+    me.attributes[name].data.foreach_get("value", values)
+    return values
+
+
+# ------------------------------------------------------------------ cut faces shown when they open (FBX, VAT)
+# RBD Disconnected Faces (Delete Connected) hides a cut face until its crack opens, in the viewport and in
+# Alembic, by deleting it frame by frame. FBX and VAT carry one mesh for the whole clip, so there the frame each
+# face opens on is worked out at export time and handed to the engine: FBX as a bone per group of such faces,
+# scaled from 0 to 1 on that frame; VAT in the lookup UV, read by the shader.
+REVEAL_ATTRIBUTE = "hrbd_opens"
+PAIRING = (nodes_rbd.ATTR_CONNECTED, nodes_rbd.ATTR_CONNECTED_PIECE, nodes_rbd.ATTR_CONNECTED_DIST,
+           nodes_rbd.ATTR_CONNECTED_CENTRE, nodes_rbd.ATTR_CONNECTED_TARGET)
+
+
+def disconnected_nodes(ob):
+    """[(modifier, node)] of the RBD Disconnected Faces nodes placed directly in the object's modifier trees."""
+    return graph.sites(ob, nodes_rbd.KIND_DISCONNECTED_FACES)
+
+
+def reveal_node(ob):
+    """The RBD Disconnected Faces node that hides the uncracked cut faces in the viewport (Mode Delete Connected),
+    or None. Like the solver node, it is only found directly in the node tree of a modifier."""
+    for mod, node in disconnected_nodes(ob):
+        mode = node.inputs["Mode"]
+        if mod.show_viewport and not mode.is_linked and mode.default_value == "Delete Connected":
+            return node
+    return None
+
+
+def has_pairing(ob):
+    """Whether the bake carries what RBD Connected Faces writes (it was placed before the solver at bake time)."""
+    info = sim.cache_info(ob)
+    return info is not None and all(name in info[1].data.attributes for name in PAIRING)
+
+
+def wants_reveal(ob):
+    """The default of the exports: do what the viewport does."""
+    return reveal_node(ob) is not None and has_pairing(ob)
+
+
+class Reveal:
+    """When each cut face of the frozen pieces is first apart, as RBD Disconnected Faces sees it.
+
+    The node itself decides: it runs, in Create Attribute mode, on a copy of the frozen pieces that is moved to
+    each baked frame in turn, with the Distance Threshold of the object's own node (2 mm without one). Its
+    Selection input is not used: every paired face counts.
+    `opens[face]`: 0 = shown from the start (not paired, or apart on the first frame); k = hidden before cache
+    frame k; `frames` = never apart in the bake, so never seen.
+
+    A face is shown from the first frame it is apart on and stays shown after. With glue, a few faces part by a
+    hair more than the threshold and close again (4 of 358 on the glass test); the viewport hides them again,
+    the export does not: a crack in glass does not heal, and a face that blinks in a game reads as a flicker.
+    `reclosed` counts those faces."""
+
+    def __init__(self, context, ob, threshold=None):
+        cache, rest, n, f, start, fps = sim.cache_info(ob)
+        pos, quat, pivots, _ = sim.read_cache(ob)
+        if threshold is None:
+            node = reveal_node(ob) or next((nd for _, nd in disconnected_nodes(ob)), None)
+            sock = node.inputs["Distance Threshold"] if node is not None else None
+            threshold = sock.default_value if sock is not None and not sock.is_linked else nodes_rbd.DISTANCE_THRESHOLD
+        self.threshold, self.frames = float(threshold), f
+        had_group = find_group(nodes_rbd.KIND_DISCONNECTED_FACES) is not None
+        me = rest.data.copy()
+        tree = tmp = None
+        try:
+            tree = bpy.data.node_groups.new("hrbd reveal", "GeometryNodeTree")
+            tree.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+            tree.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+            gin, gout = tree.nodes.new("NodeGroupInput"), tree.nodes.new("NodeGroupOutput")
+            df = tree.nodes.new("GeometryNodeGroup")
+            df.node_tree = nodes_rbd.disconnected_faces()
+            df.inputs["Mode"].default_value = "Create Attribute"
+            df.inputs["Distance Threshold"].default_value = self.threshold
+            df.inputs["Disconnected Attribute"].default_value = REVEAL_ATTRIBUTE
+            tree.links.new(gin.outputs[0], df.inputs["Geometry"])
+            tree.links.new(df.outputs["Geometry"], gout.inputs[0])
+            tmp = bpy.data.objects.new("hrbd reveal", me)
+            context.scene.collection.objects.link(tmp)
+            tmp.modifiers.new("reveal", "NODES").node_group = tree
+
+            co = np.empty(len(me.vertices) * 3, np.float64)
+            me.vertices.foreach_get("co", co)
+            piece = np.zeros(len(me.vertices), np.int32)
+            me.attributes["piece_id"].data.foreach_get("value", piece)
+            piece = np.clip(piece, 0, n - 1)
+            m = np.array(cache.matrix_world, np.float64)
+            m_inv = np.linalg.inv(m)
+            world = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+            paired_corner = np.zeros(len(me.loops), bool)
+            me.attributes[nodes_rbd.ATTR_CONNECTED].data.foreach_get("value", paired_corner)
+            nf = len(me.polygons)
+            starts = np.empty(nf, np.int32)
+            me.polygons.foreach_get("loop_start", starts)
+            self.paired = np.logical_and.reduceat(paired_corner, starts) if nf else np.zeros(0, bool)
+            apart = np.zeros((f, nf), bool)
+            got = np.zeros(nf, bool)
+            for k in range(f):
+                # where playback puts the frozen pieces on cache frame k (nodes_playback), in the object's space
+                moved = pos[k][piece] + sim._rotate(quat[k][piece], world - pivots[piece])
+                local = moved @ m_inv[:3, :3].T + m_inv[:3, 3]
+                me.vertices.foreach_set("co", local.astype(np.float32).reshape(-1))
+                me.update()
+                ev = tmp.evaluated_get(context.evaluated_depsgraph_get())
+                attr = ev.data.attributes.get(REVEAL_ATTRIBUTE)
+                if attr is None or len(ev.data.polygons) != nf:
+                    raise RuntimeError("RBD Disconnected Faces could not compare the frozen pieces. Bake again")
+                attr.data.foreach_get("value", got)
+                apart[k] = got
+        finally:
+            if tmp is not None:
+                bpy.data.objects.remove(tmp)
+            if me.users == 0:
+                bpy.data.meshes.remove(me)
+            if tree is not None:
+                bpy.data.node_groups.remove(tree)
+            group = find_group(nodes_rbd.KIND_DISCONNECTED_FACES)
+            if not had_group and group is not None and group.users == 0:
+                bpy.data.node_groups.remove(group)
+        ever = apart.any(0)
+        self.opens = np.where(self.paired, np.where(ever, apart.argmax(0), f), 0).astype(np.int32)
+        self.reclosed = int((self.paired & (apart[:-1] & ~apart[1:]).any(0)).sum()) if f > 1 else 0
+
+    def summary(self):
+        late = (self.opens > 0) & (self.opens < self.frames)
+        return {"paired_faces": int(self.paired.sum()), "faces_shown_when_they_open": int(late.sum()),
+                "faces_never_open": int((self.opens >= self.frames).sum()), "faces_that_close_again": self.reclosed,
+                "distance_threshold": self.threshold}
+
+
+def _reveal(context, ob, reveal):
+    """Reveal for an export: `reveal` None follows the viewport (wants_reveal), True asks for it, False does not.
+    None when there is nothing to reveal (no RBD Connected Faces data in the bake)."""
+    if reveal is None:
+        reveal = wants_reveal(ob)
+    if not reveal or not has_pairing(ob):
+        return None
+    return Reveal(context, ob)
+
+
+def _detach_faces(me, faces):
+    """Give each of these faces corners of its own (every edge of it split), so a bone can take its points without
+    taking a neighbour's. The shading stays as it was: the corner normals are written back as custom normals."""
+    import bmesh
+    normals = np.empty(len(me.loops) * 3, np.float32)
+    me.corner_normals.foreach_get("vector", normals)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.faces.ensure_lookup_table()
+    edges = {e for i in faces.tolist() for e in bm.faces[i].edges}
+    bmesh.ops.split_edges(bm, edges=list(edges))
+    bm.to_mesh(me)          # faces, and the corners of each face, keep their order
+    bm.free()
+    me.normals_split_custom_set(normals.reshape(-1, 3).tolist())
+
+
+def _world_rest_mesh(ob, name, with_color=True, merged=None, reveal=None):
+    """Copy of the frozen pieces placed where the object stood at bake time, plus per-vertex piece ids, and with
+    a Reveal: when each face of the copy is shown (None without one). Faces that are never shown are left out.
 
     The copy carries a colour attribute "RBD" for game shaders (linear values, not a visible colour):
     R = random per piece, G = when the piece starts to move (0 = first frame, 1 = last or never),
@@ -136,10 +302,17 @@ def _world_rest_mesh(ob, name, with_color=True, merged=None):
     """
     cache, rest = sim.cache_info(ob)[:2]
     me = rest.data.copy()
+    opens = None
     try:
         me.name = name
+        if reveal is not None:
+            me.attributes.new(REVEAL_ATTRIBUTE, "INT", "FACE").data.foreach_set("value", reveal.opens)
         if merged is not None:
             merged.apply(me)
+        if reveal is not None:
+            _delete_faces(me, _face_ints(me, REVEAL_ATTRIBUTE) >= reveal.frames)
+            opens = _face_ints(me, REVEAL_ATTRIBUTE)
+            me.attributes.remove(me.attributes[REVEAL_ATTRIBUTE])
         me.transform(cache.matrix_world)
         piece = np.zeros(len(me.vertices), np.int32)
         me.attributes["piece_id"].data.foreach_get("value", piece)
@@ -168,7 +341,7 @@ def _world_rest_mesh(ob, name, with_color=True, merged=None):
     except Exception:
         bpy.data.meshes.remove(me)
         raise
-    return me, piece
+    return me, piece, opens
 
 
 class _Selection:
@@ -204,27 +377,48 @@ class _Selection:
 
 # ------------------------------------------------------------------ Alembic
 def export_alembic(context, ob, filepath):
+    """What the viewport shows, frame by frame, with one face set per material.
+
+    Blender writes the face sets (which faces have which material) once, for the faces of the first frame. RBD
+    Disconnected Faces in a delete mode changes the faces from frame to frame, and a face that appears later then
+    gets a material of the first frame (measured on the glass example: every cut face came back with the outer
+    material). So while the file is written, every Disconnected Faces node of the object is set to Constant
+    Topology: no face is deleted, a hidden one is shrunk to a point, and the faces of the first frame are the
+    faces of every frame. The nodes are put back afterwards."""
     pos, _, _, start = _require_bake(ob)
-    with _Selection(context, [ob]):
-        bpy.ops.wm.alembic_export(filepath=filepath, start=start, end=start + pos.shape[0] - 1,
-                                  selected=True, as_background_job=False)
-    return {"file": filepath, "frames": int(pos.shape[0])}
+    switched = [node.inputs["Constant Topology"] for _, node in disconnected_nodes(ob)
+                if "Constant Topology" in node.inputs and not node.inputs["Constant Topology"].is_linked
+                and not node.inputs["Constant Topology"].default_value]
+    try:
+        for sock in switched:
+            sock.default_value = True
+        with _Selection(context, [ob]):
+            bpy.ops.wm.alembic_export(filepath=filepath, start=start, end=start + pos.shape[0] - 1,
+                                      selected=True, face_sets=True, as_background_job=False)
+    finally:
+        for sock in switched:
+            sock.default_value = False
+    return {"file": filepath, "frames": int(pos.shape[0]), "constant_topology_nodes": len(switched)}
 
 
 # ------------------------------------------------------------------ FBX with one bone per piece
 class Rig:
     """Armature (root + one bone per piece) with the baked motion as keyframes, and a skinned copy
-    of the pieces. `remove()` deletes whatever was created, also after a failure half way."""
+    of the pieces. With a Reveal, the cut faces of a piece that are shown from frame k on hang from one more
+    bone, a child of the piece's bone, that is scaled to 0 before frame k and to 1 from it: the faces sit
+    shrunk to a point until then, in any engine and with any material. `remove()` deletes whatever was
+    created, also after a failure half way."""
 
-    def __init__(self, context, ob, collection=None, merged=None):
+    def __init__(self, context, ob, collection=None, merged=None, reveal=None):
         self.arm_ob = self.skin = self.action = self.arm = self.mesh = None
+        self.reveal_bones = 0
         try:
-            self._build(context, ob, collection or context.scene.collection, merged)
+            self._build(context, ob, collection or context.scene.collection, merged, reveal)
         except Exception:
             self.remove()
             raise
 
-    def _build(self, context, ob, col, merged=None):
+    def _build(self, context, ob, col, merged=None, reveal=None):
         if merged is not None:
             pos, quat, pivots, start = merged.pos, merged.quat, merged.pivots, merged.start
         else:
@@ -234,29 +428,70 @@ class Rig:
         self.arm = arm = bpy.data.armatures.new(name + "_Rig")
         self.arm_ob = arm_ob = bpy.data.objects.new(name + "_Rig", arm)
         col.objects.link(arm_ob)
-        self.mesh, piece = _world_rest_mesh(ob, name + "_Skinned", merged=merged)
-        self.skin = skin = bpy.data.objects.new(name + "_Skinned", self.mesh)
+        self.mesh, piece, opens = _world_rest_mesh(ob, name + "_Skinned", merged=merged, reveal=reveal)
+        me = self.mesh
+        self.skin = skin = bpy.data.objects.new(name + "_Skinned", me)
         col.objects.link(skin)
+
+        # the faces shown from a later frame: one group, and one bone, per piece and frame
+        bone_of = piece.copy()                 # bone number of every vertex; the piece bones are 0..n-1
+        groups = []                            # (piece, frame, head) of the bones n, n+1, ...
+        if opens is not None and ((opens > 0) & (opens < f)).any():
+            late = np.flatnonzero((opens > 0) & (opens < f))
+            _detach_faces(me, late)
+            piece = np.zeros(len(me.vertices), np.int32)
+            me.attributes["piece_id"].data.foreach_get("value", piece)
+            bone_of = piece.copy()
+            starts = np.empty(len(me.polygons), np.int32)
+            totals = np.empty(len(me.polygons), np.int32)
+            me.polygons.foreach_get("loop_start", starts)
+            me.polygons.foreach_get("loop_total", totals)
+            loop_vert = np.empty(len(me.loops), np.int32)
+            me.loops.foreach_get("vertex_index", loop_vert)
+            co = np.empty(len(me.vertices) * 3, np.float64)
+            me.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3)
+            face_piece = piece[loop_vert[starts]]
+            keys = sorted({(int(face_piece[i]), int(opens[i])) for i in late.tolist()})
+            number = {key: n + j for j, key in enumerate(keys)}
+            heads = {}
+            for i in late.tolist():
+                key = (int(face_piece[i]), int(opens[i]))
+                verts = loop_vert[starts[i]:starts[i] + totals[i]]
+                bone_of[verts] = number[key]
+                heads.setdefault(key, []).append(verts)
+            for key in keys:
+                verts = np.unique(np.concatenate(heads[key]))
+                groups.append((key[0], key[1], co[verts].mean(0)))
+        self.reveal_bones = len(groups)
 
         with _Selection(context, [arm_ob]):
             bpy.ops.object.mode_set(mode="EDIT")
             try:
                 root = arm.edit_bones.new("root")
                 root.head, root.tail = (0.0, 0.0, 0.0), (0.0, 0.1, 0.0)
+                pieces = []
                 for i in range(n):
                     eb = arm.edit_bones.new(f"piece_{i:04d}")
                     eb.head = Vector(pivots[i])
                     eb.tail = Vector(pivots[i]) + Vector((0.0, 0.1, 0.0))
                     eb.parent = root
+                    pieces.append(eb)
+                for i, k, head in groups:
+                    eb = arm.edit_bones.new(f"piece_{i:04d}_opens_{k:04d}")
+                    eb.head = Vector(head)
+                    eb.tail = Vector(head) + Vector((0.0, 0.1, 0.0))
+                    eb.parent = pieces[i]
             finally:
                 bpy.ops.object.mode_set(mode="OBJECT")
+        bone_names = [f"piece_{i:04d}" for i in range(n)] + [f"piece_{i:04d}_opens_{k:04d}" for i, k, _ in groups]
 
-        order = np.argsort(piece, kind="stable")
-        bounds = np.append(0, np.cumsum(np.bincount(piece, minlength=n)))
-        for i in range(n):
-            idx = order[bounds[i]:bounds[i + 1]]
+        order = np.argsort(bone_of, kind="stable")
+        bounds = np.append(0, np.cumsum(np.bincount(bone_of, minlength=len(bone_names))))
+        for b, bone in enumerate(bone_names):
+            idx = order[bounds[b]:bounds[b + 1]]
             if len(idx):
-                skin.vertex_groups.new(name=f"piece_{i:04d}").add(idx.tolist(), 1.0, "REPLACE")
+                skin.vertex_groups.new(name=bone).add(idx.tolist(), 1.0, "REPLACE")
         skin.modifiers.new("Armature", "ARMATURE").object = arm_ob
         skin.parent = arm_ob
 
@@ -284,17 +519,21 @@ class Rig:
         co = np.empty(f * 2, np.float32)
         co[0::2] = np.arange(start, start + f)
         linear = np.ones(f, np.int32)
+
+        def curves(bone, path, data):
+            for c in range(data.shape[1]):
+                fc = bag.fcurves.new(f'pose.bones["{bone}"].{path}', index=c, group_name=bone)
+                fc.keyframe_points.add(f)
+                co[1::2] = data[:, c]
+                fc.keyframe_points.foreach_set("co", co)
+                fc.keyframe_points.foreach_set("interpolation", linear)
+                fc.update()
         for i in range(n):
-            bone = f"piece_{i:04d}"
-            for path, data in ((f'pose.bones["{bone}"].location', loc[:, i]),
-                               (f'pose.bones["{bone}"].rotation_quaternion', rq[:, i])):
-                for c in range(data.shape[1]):
-                    fc = bag.fcurves.new(path, index=c, group_name=bone)
-                    fc.keyframe_points.add(f)
-                    co[1::2] = data[:, c]
-                    fc.keyframe_points.foreach_set("co", co)
-                    fc.keyframe_points.foreach_set("interpolation", linear)
-                    fc.update()
+            curves(bone_names[i], "location", loc[:, i])
+            curves(bone_names[i], "rotation_quaternion", rq[:, i])
+        for j, (i, k, _) in enumerate(groups):
+            # 0 before frame k, 1 from it: an engine that blends keys grows the faces from a point over frame k-1..k
+            curves(bone_names[n + j], "scale", np.repeat((np.arange(f) >= k).astype(np.float32)[:, None], 3, axis=1))
 
     def remove(self):
         for o in (self.skin, self.arm_ob):
@@ -307,15 +546,21 @@ class Rig:
         self.arm_ob = self.skin = self.action = self.arm = self.mesh = None
 
 
-def export_fbx(context, ob, filepath, keep_rig=False, merge=False, merge_distance=0.01):
-    """`merge`: pieces that never come apart share one bone, see Merged."""
+def _reveal_info(reveal):
+    return reveal.summary() if reveal is not None else {"faces_shown_when_they_open": 0, "faces_never_open": 0}
+
+
+def export_fbx(context, ob, filepath, keep_rig=False, merge=False, merge_distance=0.01, reveal=None):
+    """`merge`: pieces that never come apart share one bone, see Merged. `reveal`: cut faces paired by RBD
+    Connected Faces are shown from the frame they come apart on (see Reveal; None = as the viewport does)."""
     cache, _, n, f, start, fps = sim.cache_info(ob) or (None,) * 6
     if cache is None:
         raise RuntimeError("Nothing is baked on this object (or the bake is incomplete). Bake the simulation first.")
     scene = context.scene
     merged = Merged(ob, merge_distance) if merge else None
+    shown = _reveal(context, ob, reveal)
     bones = merged.count if merge else n
-    rig = Rig(context, ob, merged=merged)
+    rig = Rig(context, ob, merged=merged, reveal=shown)
     prev_range = (scene.frame_start, scene.frame_end)
     prev_fps = (scene.render.fps, scene.render.fps_base)
     ok = False
@@ -337,10 +582,11 @@ def export_fbx(context, ob, filepath, keep_rig=False, merge=False, merge_distanc
     finally:
         scene.frame_start, scene.frame_end = prev_range
         scene.render.fps, scene.render.fps_base = prev_fps
+        reveal_bones = rig.reveal_bones
         if not (keep_rig and ok):
             rig.remove()
-    return {"file": filepath, "bones": bones + 1, "frames": f, "pieces": n,
-            "hidden_faces": int(merged.hidden.sum()) if merge else 0}
+    return {"file": filepath, "bones": bones + 1 + reveal_bones, "reveal_bones": reveal_bones, "frames": f, "pieces": n,
+            "hidden_faces": int(merged.hidden.sum()) if merge else 0, **_reveal_info(shown)}
 
 
 # ------------------------------------------------------------------ rigid-body VAT
@@ -458,11 +704,14 @@ def _dump_json(meta):
     return "{\n" + ",\n".join(lines) + "\n}\n"
 
 
-def export_vat(context, ob, directory, name=None, basis="UNITY", merge=False, merge_distance=0.01):
-    """`merge`: pieces that never come apart share one texture column, see Merged."""
+def export_vat(context, ob, directory, name=None, basis="UNITY", merge=False, merge_distance=0.01, reveal=None):
+    """`merge`: pieces that never come apart share one texture column, see Merged. `reveal`: cut faces paired by
+    RBD Connected Faces are shown from the frame they come apart on (see Reveal; None = as the viewport does).
+    The frame is in the lookup UV (v = -frame), and the shader hides the face before it."""
     pos, quat, pivots, start = _require_bake(ob)
     source_count = len(pivots)
     merged = Merged(ob, merge_distance) if merge else None
+    shown = _reveal(context, ob, reveal)
     if merge:
         pos, quat, pivots = merged.pos, merged.quat, merged.pivots
     fps = sim.cache_info(ob)[5]
@@ -477,7 +726,7 @@ def export_vat(context, ob, directory, name=None, basis="UNITY", merge=False, me
 
     me = mesh_ob = None
     try:
-        me, piece = _world_rest_mesh(ob, name + "_VAT", merged=merged)
+        me, piece, opens = _world_rest_mesh(ob, name + "_VAT", merged=merged, reveal=shown)
         co = np.empty(len(me.vertices) * 3, np.float32)
         me.vertices.foreach_get("co", co)
         reach = float(np.linalg.norm(co.reshape(-1, 3) - pivots[piece], axis=1).max())
@@ -492,6 +741,15 @@ def export_vat(context, ob, directory, name=None, basis="UNITY", merge=False, me
         lookup = np.zeros((len(loop_vert), 2), np.float32)
         lookup[:, 0] = (piece[loop_vert] + 0.5) / layout["width"]
         lookup[:, 1] = 0.5
+        if opens is not None:
+            # v = -k on the corners of a face shown from frame k on (k >= 1). Every other face keeps 0.5, the value
+            # of exports that had no such faces, so a shader that ignores v shows all faces, as it always did.
+            totals = np.empty(len(me.polygons), np.int32)
+            me.polygons.foreach_get("loop_total", totals)
+            later = np.zeros(len(me.polygons), np.float32)       # the two bounds triangles are the last faces
+            later[:len(opens)] = np.where((opens > 0) & (opens < layout["frame_count"]), opens, 0)
+            corner = np.repeat(later, totals)
+            lookup[:, 1] = np.where(corner > 0, -corner, 0.5)
         lookup_uv_index = _lookup_as_second_uv(me, lookup)
         mesh_ob = bpy.data.objects.new(name + "_VAT", me)
         scene.collection.objects.link(mesh_ob)
@@ -514,7 +772,8 @@ def export_vat(context, ob, directory, name=None, basis="UNITY", merge=False, me
         "basis_matrix_from_blender": BASIS[basis].tolist(),
         "fps": fps,
         "start_frame": start,
-        "lookup_uv_layer": "VAT, the second UV channel of the mesh (TEXCOORD1): u = (piece + 0.5) / width",
+        "lookup_uv_layer": "VAT, the second UV channel of the mesh (TEXCOORD1): u = (piece + 0.5) / width; "
+                           "v = 0.5, or -k on a cut face that is hidden before frame k (it opens on frame k)",
         "lookup_uv_index": lookup_uv_index,
         "position_file": os.path.basename(paths["pos.exr"]),
         "rotation_file": os.path.basename(paths["rot.exr"]),
@@ -535,6 +794,11 @@ def export_vat(context, ob, directory, name=None, basis="UNITY", merge=False, me
         "vertex_color": "linear RGBA: R random per piece, G start of motion 0..1 of the clip, "
                         "B distance from the impact point 0..1, A 1 on cut faces",
         "import_notes": "textures: no sRGB, no mipmaps, no compression, point filter, clamp, RGBAHalf or RGBAFloat",
+        "cut_faces": "cut faces paired by RBD Connected Faces: hidden by the shader (moved out of view) before the "
+                     "frame they come apart on, shown from then on; faces that never come apart are not in the mesh"
+                     if shown is not None else "every face is shown on every frame",
+        "cut_faces_shown_when_they_open": _reveal_info(shown)["faces_shown_when_they_open"],
+        "cut_faces_left_out": _reveal_info(shown)["faces_never_open"],
         **layout,
     }
     events = sim.read_events(ob)
@@ -551,4 +815,4 @@ def export_vat(context, ob, directory, name=None, basis="UNITY", merge=False, me
     with open(paths["vat.json"], "w", encoding="utf-8") as fh:
         fh.write(_dump_json(meta))
     return {"files": list(paths.values()), "json": paths["vat.json"], "events": int(len(events)), "pieces": source_count,
-            "hidden_faces": int(merged.hidden.sum()) if merge else 0, **layout}
+            "hidden_faces": int(merged.hidden.sum()) if merge else 0, **_reveal_info(shown), **layout}

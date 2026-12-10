@@ -5,7 +5,7 @@ These four files play a VAT export from the extension in Unity (URP). They are n
 | File | What it is |
 |---|---|
 | `HStyleRbdVAT_URP.shader` | A URP shader that works as it is, with shadow and depth passes. Lighting is the main directional light plus ambient |
-| `HStyleRbdVAT.hlsl` | The decode function, for calling from your own shader. How to use it is written at the top of the file |
+| `HStyleRbdVAT.hlsl` | The decode function and the function that hides cut faces until they open, for calling from your own shader. How to use them is written at the top of the file |
 | `HStyleRbdVatSetup.cs` | Editor menu **Assets > H-Style RBD Nodes > Set Up VAT From Json** |
 | `HStyleRbdVatPlayer.cs` | Playback component: plays the clip once, and can emit particles where the pieces break apart |
 

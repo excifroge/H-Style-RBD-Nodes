@@ -864,6 +864,10 @@ Bullet 子步数。每帧的解算步数。碎块运动很快或很薄时请增�
 <tr><td colspan="3"><b>Disconnected Attribute</b></td><td>
 分开属性。Create Attribute 写入的面属性名，默认 <code>disconnected</code>。配对过、现在已经分开的面为真。
 </td></tr>
+<tr><td colspan="3"><b>Constant Topology</b></td><td>
+拓扑不变。只对两个删除模式起作用：面不删掉，而是缩成面中心的一个点，网格每一帧的面都一样，着色不变。默认关闭。<br>
+Blender 的 Alembic 导出只按第一帧的面写材质分组，后出现的面会拿到错误的材质。<b>Export Alembic</b> 会在导出期间自动打开它（这个输入接了线时除外），平时不需要手动打开。
+</td></tr>
 </tbody>
 </table>
 
@@ -958,9 +962,14 @@ RBD 节点之间通过以下属性传递数据。在节点之间插入自己的�
 </tbody>
 </table>
 
-FBX 和 VAT 导出的是原始的烘焙结果，不受 **Time Scale** 和 **Frame Offset** 影响。Alembic 导出的是视口中显示的结果。
+FBX 和 VAT 导出的是原始的烘焙结果，不受 **Time Scale** 和 **Frame Offset** 影响。Alembic 导出的是视口中显示的结果，每个材质一个面集 (face set)。
 
-因此 `RBD Disconnected Faces` 逐帧删面的结果只能用 Alembic 导出。FBX 和 VAT 不会逐帧隐藏切面；开启 **Merge Unbroken Pieces** 时，合并成一块的碎块之间、拐角完全对上的切面会被删掉。
+`RBD Disconnected Faces` 设为 Delete Connected 时，切面在裂开之前一直隐藏。三种导出都保留这个效果。
+
+* Alembic：导出期间节点自动打开 **Constant Topology**，被隐藏的面缩成一个点。每一帧的面都一样，后出现的切面也保持自己的材质
+* FBX 和 VAT：导出时逐帧计算每个切面第一次裂开的帧。FBX 中，同一块碎块上在同一帧裂开的切面挂在一根额外的骨骼上，这根骨骼在那一帧之前缩放为 0。VAT 中，这一帧写在网格的 UV 里，着色器在那一帧之前隐藏这些面。始终没有裂开的切面不导出
+
+开启 **Merge Unbroken Pieces** 时，合并成一块的碎块之间、拐角完全对上的切面会被删掉。
 
 FBX 和 VAT 的导出选项如下。
 
@@ -991,6 +1000,10 @@ FBX 和 VAT 的导出选项如下。
 <tr><td colspan="3"><b>Keep Rig in Scene</b></td><td>
 把骨架留在场景里。<b>仅 FBX。</b>导出后保留生成的骨架和蒙皮网格。
 </td></tr>
+<tr><td colspan="3"><b>Show Cut Faces When They Open</b></td><td>
+裂开时才显示切面。按视口中 <code>RBD Disconnected Faces</code>（Delete Connected）的判断，<code>RBD Connected Faces</code> 配对过的切面在裂开之前隐藏，裂开之后一直显示；始终没有裂开的切面不导出。和视口的区别见<a href="#限制">限制</a>。<br>
+物体的修改器里有设为 Delete Connected 的 <code>RBD Disconnected Faces</code> 节点，并且烘焙结果里有 <code>RBD Connected Faces</code> 的配对数据（烘焙时它在解算之前）时，默认启用。
+</td></tr>
 </tbody>
 </table>
 
@@ -1004,7 +1017,8 @@ FBX 和 VAT 的导出选项如下。
 **VAT**  
 先把下表中 Unity 用的四个文件放入工程，位置不限，只要在 `Assets` 下。  
 再把导出的文件放入 `Assets` 下的一个文件夹，选中导出的 `.json`，执行菜单 **Assets > H-Style RBD Nodes > Set Up VAT From Json**。  
-贴图的导入设置、材质和预制体会自动生成，预制体可以直接放入场景。
+贴图的导入设置、材质和预制体会自动生成，预制体可以直接放入场景。  
+裂开之前要隐藏的切面由着色器隐藏，阴影和深度通道也一样。
 
 Unity 用的文件不包含在扩展中，需要另行下载：本仓库的 [`Unity`](Unity) 文件夹，或 [Releases](https://github.com/excifroge/H-Style-RBD-Nodes/releases) 页面上的 `h_style_rbd_unity-x.y.z.zip`。  
 一个 Unity 工程中只需要保留一份。
@@ -1015,7 +1029,7 @@ Unity 用的文件不包含在扩展中，需要另行下载：本仓库的 [`Un
 </thead>
 <tbody>
 <tr><td><code>HStyleRbdVAT_URP.shader</code></td><td>可直接使用的 URP 着色器，包含阴影和深度通道。光照只计算主方向光和环境光</td></tr>
-<tr><td><code>HStyleRbdVAT.hlsl</code></td><td>解码函数。接入自己的着色器时调用，用法写在文件开头</td></tr>
+<tr><td><code>HStyleRbdVAT.hlsl</code></td><td>解码函数和隐藏切面的函数。接入自己的着色器时调用，用法写在文件开头</td></tr>
 <tr><td><code>HStyleRbdVatSetup.cs</code></td><td>上述的设置菜单（编辑器脚本）</td></tr>
 <tr><td><code>HStyleRbdVatPlayer.cs</code></td><td>播放组件（运行时脚本）</td></tr>
 </tbody>
@@ -1064,6 +1078,7 @@ VAT 的 `.json` 中还记录了断裂事件：每一对相邻碎块分开的时�
 * 位置贴图的 RGB 为该帧碎块轴心的位置，旋转贴图的 RGBA 为相对静止姿态的四元数 xyzw
 * 坐标位于导出网格的物体空间，已换算为目标引擎的轴向（Unity：Blender 的 `(x, y, z)` 变为 `(-x, z, -y)`）
 * 网格的第二个 UV 通道 (`TEXCOORD1`) 的 u 为 `(碎块编号 + 0.5) / 贴图宽度`
+* 同一 UV 通道的 v 一般为 0.5。在烘焙的第 `k` 帧（贴图的第 `k` 行，从 0 数起）才裂开的切面上为 `-k`，着色器在第 `k` 帧之前把这些面移到画面之外
 * 解码：`位置 = 该帧的轴心 + 旋转(顶点 - 静止轴心)`，法线和切线只进行旋转
 * 贴图使用 RGBA Half 时，10 米范围内的误差约为 2 到 3 毫米
 
@@ -1117,10 +1132,11 @@ VAT 的 `.json` 中还记录了断裂事件：每一对相邻碎块分开的时�
 * 启用 **Detail** 后，切面与外表面在接缝处位置重合但没有焊接
 * 每块碎块在解算时对应一个 Blender 物体。500 块没有问题，2000 块以上会明显变慢
 * 断裂事件只随 VAT 导出
-* `RBD Disconnected Faces` 的逐帧删面只能经 Alembic 导出
+* FBX 和 VAT 中，切面从第一次裂开起一直显示。裂开后又合上的切面（测试用的一块玻璃上，358 个配对面中有 4 个）在视口里会再次隐藏，导出后不会
+* FBX 和 VAT 判断切面何时裂开时只用 `RBD Disconnected Faces` 的 **Distance Threshold**（接了线时按默认的 2 毫米），不看它的 **Selection**
+* FBX 中，切面的骨骼在关键帧之间线性插值：切面在裂开的前一帧和那一帧之间从一个点长大。VAT 中切面在那一帧直接出现
 * `RBD Connected Faces` 的 Faces 模式只看离面中心最近的那块碎块；同时贴着两块碎块的面请改用 Face Corners
 * 面中间的开口只在面中心检测：偏离中心的开口看不出来。凹形面的中心可能落在面外，这样的面不配对，一直显示
-* Alembic 导出不写材质分组 (face sets)，导入后所有面是同一个材质
 * 场景的单位缩放不为 1 时不予考虑，一个 Blender 单位始终视为 1 米
 * 导出会直接覆盖同名的文件
 

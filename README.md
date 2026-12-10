@@ -864,6 +864,10 @@ Glued pieces can move slightly relative to each other. If this value is too smal
 <tr><td colspan="3"><b>Disconnected Attribute</b></td><td>
 Name of the face attribute written by Create Attribute. The default is <code>disconnected</code>. True for faces that were paired and have now separated.
 </td></tr>
+<tr><td colspan="3"><b>Constant Topology</b></td><td>
+Applies only to the two delete modes: faces are collapsed to their centers instead of deleted, so the mesh has the same faces on every frame, with unchanged shading. Off by default.<br>
+Blender's Alembic exporter writes material groups using only the faces of the first frame, so faces that appear later get the wrong material. <b>Export Alembic</b> enables this input automatically during export unless it is linked. Normally, you do not need to enable it manually.
+</td></tr>
 </tbody>
 </table>
 
@@ -958,9 +962,14 @@ After baking, use the three export buttons at the bottom of the Sidebar.
 </tbody>
 </table>
 
-FBX and VAT export the raw baked result, unaffected by **Time Scale** or **Frame Offset**. Alembic exports the result shown in the viewport.
+FBX and VAT export the raw baked result, unaffected by **Time Scale** or **Frame Offset**. Alembic exports the result shown in the viewport, with one face set per material.
 
-Therefore, the per-frame face deletion by `RBD Disconnected Faces` can only be exported through Alembic. FBX and VAT do not hide cut faces per frame. With **Merge Unbroken Pieces** enabled, cut faces between pieces merged into one are removed if their corners match completely.
+With `RBD Disconnected Faces` set to Delete Connected, cut faces stay hidden until they open. All three export formats preserve this effect.
+
+* Alembic: **Constant Topology** is enabled automatically during export, collapsing hidden faces to a point. The mesh has the same faces on every frame, so cut faces that appear later retain their materials
+* FBX and VAT: export checks each frame to find when each cut face first opens. In FBX, cut faces on the same piece that open on the same frame are assigned to one extra bone, scaled to 0 before that frame. In VAT, this frame is stored in the mesh's UVs, and the shader hides those faces before that frame. Faces that never open are omitted
+
+With **Merge Unbroken Pieces** enabled, cut faces between pieces merged into one are removed if their corners match completely.
 
 FBX and VAT export options are listed below.
 
@@ -991,6 +1000,10 @@ Pieces are merged only if no point on them deviates from the simulated result by
 <tr><td colspan="3"><b>Keep Rig in Scene</b></td><td>
 <b>FBX only.</b> Keeps the generated armature and skinned mesh in the scene after export.
 </td></tr>
+<tr><td colspan="3"><b>Show Cut Faces When They Open</b></td><td>
+Uses the separation test of <code>RBD Disconnected Faces</code> (Delete Connected) in the viewport: cut faces paired by <code>RBD Connected Faces</code> stay hidden until they open, then stay visible. Faces that never open are omitted. See <a href="#limitations">Limitations</a> for differences from the viewport.<br>
+Enabled by default when the object's modifiers contain an <code>RBD Disconnected Faces</code> node set to Delete Connected and the bake contains pairing data from <code>RBD Connected Faces</code> (placed before the solver at bake time).
+</td></tr>
 </tbody>
 </table>
 
@@ -1004,7 +1017,8 @@ The default Keyframe Reduction can introduce deviations of 1 to 2 centimeters in
 **VAT**  
 First, place the four Unity files listed below anywhere under `Assets` in your project.  
 Then place the exported files in a folder under `Assets`, select the exported `.json`, and run **Assets > H-Style RBD Nodes > Set Up VAT From Json**.  
-Texture import settings, materials, and a prefab are generated automatically. Place the prefab directly in the scene.
+Texture import settings, materials, and a prefab are generated automatically. Place the prefab directly in the scene.  
+The shader hides cut faces until they open, including in the shadow and depth passes.
 
 The Unity files are not included in the extension and must be downloaded separately: from this repository's [`Unity`](Unity) folder, or as `h_style_rbd_unity-x.y.z.zip` from the [Releases](https://github.com/excifroge/H-Style-RBD-Nodes/releases) page.  
 Keep only one copy in each Unity project.
@@ -1015,7 +1029,7 @@ Keep only one copy in each Unity project.
 </thead>
 <tbody>
 <tr><td><code>HStyleRbdVAT_URP.shader</code></td><td>A ready-to-use URP shader with shadow and depth passes. Lighting uses only the main directional light and ambient light</td></tr>
-<tr><td><code>HStyleRbdVAT.hlsl</code></td><td>Decoding functions to call from your own shader. Usage is documented at the top of the file</td></tr>
+<tr><td><code>HStyleRbdVAT.hlsl</code></td><td>Functions for decoding and hiding cut faces, to call from your own shader. Usage is documented at the top of the file</td></tr>
 <tr><td><code>HStyleRbdVatSetup.cs</code></td><td>The setup menus described above (Editor script)</td></tr>
 <tr><td><code>HStyleRbdVatPlayer.cs</code></td><td>Playback component (runtime script)</td></tr>
 </tbody>
@@ -1064,6 +1078,7 @@ This extension uses its own format, `hrbd_vat_1`, which is incompatible with VAT
 * The position texture's RGB stores the piece pivot's position for that frame; the rotation texture's RGBA stores the quaternion xyzw relative to the rest pose
 * Coordinates are in the exported mesh's object space, converted to the target engine's axes (Unity: Blender's `(x, y, z)` becomes `(-x, z, -y)`)
 * The u coordinate in the mesh's second UV channel (`TEXCOORD1`) is `(piece ID + 0.5) / texture width`
+* The v coordinate in the same UV channel is normally 0.5. On cut faces that open at baked frame `k` (texture row `k`, counting from 0), it is `-k`; the shader moves these faces out of view before frame `k`
 * Decode: `position = pivot for this frame + rotation(vertex - rest pivot)`; normals and tangents are only rotated
 * With RGBA Half textures, error within a 10-meter range is approximately 2 to 3 millimeters
 
@@ -1117,10 +1132,11 @@ These examples are generated by `Examples/make_examples.py`.
 * With **Detail** enabled, vertices along the seam between cut faces and exterior surfaces coincide but are not welded
 * Each piece becomes a Blender object during simulation. 500 pieces is comfortable; 2000 or more is noticeably slower
 * Fracture events are exported only with VAT
-* Per-frame face deletion by `RBD Disconnected Faces` can only be exported through Alembic
+* In FBX and VAT, cut faces stay visible after they first open. Faces that open and then close again (4 of 358 paired faces on a piece of glass used for testing) are hidden again in the viewport, but remain visible in the export
+* FBX and VAT use only the **Distance Threshold** of `RBD Disconnected Faces` to determine when cut faces open (the default of 2 millimeters if the input is linked), ignoring its **Selection**
+* In FBX, the cut faces' bone scale is linearly interpolated between keyframes: the faces grow from a point between the frame before they open and the opening frame. In VAT, they appear immediately on the opening frame
 * In Faces mode, `RBD Connected Faces` only considers the piece nearest to the face center. Use Face Corners for faces touching two pieces
 * Openings in the middle of a face are checked only at the face center; openings away from the center are not detected. A concave face's center may lie outside the face, leaving it unpaired and always visible
-* Alembic export does not write material groups (face sets); all faces have the same material after import
 * Scene unit scales other than 1 are ignored; one Blender unit is always treated as 1 meter
 * Export overwrites files with the same name
 

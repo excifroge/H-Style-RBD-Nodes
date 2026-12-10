@@ -96,7 +96,7 @@ All are built in `Extension/nodes_rbd.py` and listed in `nodes_rbd.NODES = {kind
 | `RBD Exploded View` | `exploded_view` | Pushes pieces apart for inspection |
 | `RBD Connected Faces` | `connected_faces` | Before the solver: every corner of a cut face remembers the piece it touches and its distance to that piece at rest. Changes no geometry |
 | `RBD Bullet Solver` | `bullet_solver` | Holds the solver settings and, after a bake, plays the result |
-| `RBD Disconnected Faces` | `disconnected_faces` | After the solver: compares with what Connected Faces stored; marks the faces that came apart, or deletes the ones that did not (glass) or the ones that did |
+| `RBD Disconnected Faces` | `disconnected_faces` | After the solver: compares with what Connected Faces stored; marks the faces that came apart, or deletes the ones that did not (glass) or the ones that did. `Constant Topology` shrinks those faces to their centre instead of deleting them |
 
 How the two face nodes work, and why:
 - The pairs are found in Geometry Nodes, per face corner, by `_nearest_other_piece`. `Sample Nearest Surface`
@@ -139,6 +139,11 @@ How the two face nodes work, and why:
   the face domain, where a position is the face centre and a piece number is the average of the corners'
   numbers (a real bug before the tests caught it); an average of booleans compared with 0.9999 is wrong on a
   face with thousands of corners.
+- `Constant Topology` (delete modes only): instead of Delete Geometry, every corner of a paired face gets its
+  own point (`Split Edges` on the faces whose corners are all paired), the corner normals captured before are
+  set back as custom normals (`Set Mesh Normal`, tangent space; shading within 0.05 degrees), and the faces to
+  hide are moved to their centre. The faces, their order and the point count are then the same on every
+  frame. It exists for `export.export_alembic` (section 6); off by default because it adds points.
 - Missing data is reported with a `Warning` node, and the geometry passes through unchanged in every mode,
   an attribute of the output's name included (Create Attribute used to overwrite it).
   `Show` takes a single value and `Exists` of a Named Attribute is a field, so `_lacks()` reduces it with
@@ -238,6 +243,16 @@ interpolated between two cache frames (`nodes_playback`).
 **The VAT export** writes schema `hrbd_vat_1` (`export.VAT_SCHEMA`); the layout is described in the README
 and in the header of `Unity/HStyleRbdVAT.hlsl`. The Unity files check the schema string. The `.json` of an
 export names the address of the Unity files (`export.UNITY_FILES_URL`).
+The v of the lookup UV (`TEXCOORD1`) is 0.5, or `-k` on a cut face that is hidden before cache frame `k`;
+`HStyleRbdHideFace` in the `.hlsl` moves such a vertex out of view (clip position `(2, 2, 2, 1)`) while
+`frame < k`. Files exported before this have 0.5 everywhere and play as before, so the schema stayed
+`hrbd_vat_1`.
+
+**Bone FBX names**: `root`, `piece_<i:04d>` per piece, and `piece_<i:04d>_opens_<k:04d>` (child of its piece's
+bone, scale 0 before cache frame `k`, 1 from it) per piece and frame on which some of its cut faces open.
+
+**Inputs of `RBD Disconnected Faces` read by `export.py`** by name: `Mode`, `Distance Threshold`,
+`Constant Topology`.
 
 **Operators**: `hrbd.setup`, `hrbd.add_node`, `hrbd.check_mesh`, `hrbd.cursor_to_input`, `hrbd.bake`,
 `hrbd.free_bake`, `hrbd.export_fbx`, `hrbd.export_vat`, `hrbd.export_alembic`.
@@ -295,6 +310,23 @@ makes the per-piece vertex colours. `Merged` merges pieces that never separate: 
 points stay together for the whole bake form a group, one piece's motion stands for the group, every piece is
 then checked against the tolerance and leaves the group if it would deviate more, and a cut face whose
 corners are all shared with another piece of the same group is dropped as hidden.
+
+Cut faces that RBD Disconnected Faces (Delete Connected) hides until they open:
+- Alembic exports what the viewport shows, but Blender writes the face sets once, for the faces of the first
+  frame (section 7). `export_alembic` therefore sets `Constant Topology` on every Disconnected Faces node of
+  the object for the time of the export (unwired inputs that are off) and puts them back in a `finally`.
+- FBX and VAT carry the frozen pieces. `Reveal` works out, per face of the frozen pieces, the first cache frame
+  on which it is apart: it runs the real Disconnected Faces group (Mode Create Attribute, the object's own
+  `Distance Threshold`, `nodes_rbd.DISTANCE_THRESHOLD` without a node) on a temporary copy of the frozen
+  pieces moved to each cache frame with numpy, so the export can never disagree with the node (0.16 s for 60
+  frames of the glass test). `opens[face]`: 0 shown from the start, `k` hidden before cache frame `k`,
+  `frames` never apart (left out of the export). The reveal is monotonic: a face that closes again stays shown
+  (`reclosed` counts them). `wants_reveal(ob)` (a Delete Connected node and the pairing data in the bake) is
+  the default of the export operators.
+- `_world_rest_mesh(..., reveal=)` carries `opens` through `Merged.apply` as a face attribute and drops the
+  faces that never open. `Rig` detaches the late faces (`_detach_faces`: bmesh `split_edges`, corner normals
+  written back as custom normals) and hangs them, per (piece, frame), on a child bone scaled 0 then 1.
+  `export_vat` writes `-k` into v of the lookup UV.
 
 **`ui.py`**: operators, the `Add > RBD` menu, and two panels that draw the inputs of the RBD nodes of the
 active object with `layout.template_node_inputs(node)`. `TEMPLATES` are the networks the set-up operator
@@ -360,6 +392,15 @@ Rigid bodies
 - A collider whose shape changes over time updates once per frame and hits too hard. An object that was
   itself baked by this add-on is not a reliable collider; simulate the objects together instead.
 
+Exporters
+
+- Blender's **Alembic** exporter (`face_sets=True`) writes which faces have which material once, for the faces
+  of the first frame. On a mesh whose faces change from frame to frame, every face that appears later gets a
+  material of the first frame (on `04_glass`: 256 to 302 wrong faces on the frames sampled from 10 on; without `face_sets`,
+  every face has material 0). Hence `Constant Topology`.
+- `bmesh.ops.split_edges` keeps the order of the faces and of the corners of each face; the vertices change.
+  Custom normals set per corner afterwards keep the shading.
+
 Other
 
 - Blender's own dictionary wins for interface words it already translates, and node group sockets have no
@@ -392,7 +433,7 @@ A single case can be named after the output folder, as in the last line above.
 | Suite | Covers |
 |---|---|
 | `test_fracture.py` | The cutting kernel: volumes, closed pieces, attributes, UVs, normals, the three patterns |
-| `test_nodes.py` | The RBD nodes end to end. Cases: `material_fracture` (constraint network against the Python reference), `solver`, `pieces` (Assemble, rules, proxy), `forces` (hand-over timing, initial velocity and spin, force fields), `faces` (Connected / Disconnected Faces against a Python reference on every frame of a glass bake, the three modes compared by face id, Alembic, and scenes with a known answer: gaps, an open middle, a face under two pieces, joined geometry, missing attributes, Interior Detail), `upgrade` (old groups keep values, wires and the animation of their inputs) |
+| `test_nodes.py` | The RBD nodes end to end. Cases: `material_fracture` (constraint network against the Python reference), `solver`, `pieces` (Assemble, rules, proxy), `forces` (hand-over timing, initial velocity and spin, force fields), `faces` (Connected / Disconnected Faces against a Python reference on every frame of a glass bake, the three modes compared by face id, Alembic, and scenes with a known answer: gaps, an open middle, a face under two pieces, joined geometry, missing attributes, Interior Detail), `cut_faces_export` (Constant Topology against the delete modes; Alembic read back on every frame, faces and materials; `Reveal` against the viewport's first frame apart; FBX read back on every frame, merged and not; VAT decoded with the shader's rule on every frame; every shader pass calls `HStyleRbdHideFace`), `upgrade` (old groups keep values, wires and the animation of their inputs) |
 | `test_bake.py` | The solver through the legacy path: glue, clusters, anchors, activation, events, cache, undo on failure |
 | `test_export.py` | FBX, VAT, Alembic read back and compared with the bake; merging |
 | `test_stress.py` | Awkward models through the node workflow: open, non-manifold, scaled, parented, tiny, huge, far from the origin |
@@ -477,14 +518,18 @@ only the **points** of each piece, and the temporary mesh of a body has vertices
 return topology from `graph.proxy`, build the temporary meshes with faces, and then choose the shape.
 
 **Add an export option**: operator property in `ui.py`, argument in `export.py`, a read-back check in
-`Tests/test_export.py`. FBX and VAT export the raw bake; Alembic exports what the viewport shows.
+`Tests/test_export.py`. FBX and VAT export the raw bake; Alembic exports what the viewport shows. An option
+whose default depends on the object is set in `_ExportBase.invoke` (as `reveal`) and marked `SKIP_SAVE`, or
+the file browser remembers the last value.
 
 **Change the VAT layout**: everything below reads the same layout and has to change together.
 - `export.export_vat` writes the two textures, the mesh with the lookup UV as its second UV set
   (`_lookup_as_second_uv`), and the `.json` (the metadata dictionary is built inside `export_vat`).
   `Merged` changes how many texture columns there are.
-- `HStyleRbdVAT.hlsl` decodes the textures; `HStyleRbdVAT_URP.shader` calls it from three passes
-  (forward, shadow caster, depth only).
+- `HStyleRbdVAT.hlsl` decodes the textures and hides the cut faces (`HStyleRbdHideFace`, from v of the lookup
+  UV); `HStyleRbdVAT_URP.shader` calls both from three passes (forward, shadow caster, depth only). A pass
+  that forgets the hiding draws a shadow or a depth for faces that are not there (`cut_faces_export` checks
+  the source for it).
 - `HStyleRbdVatSetup.cs` and `HStyleRbdVatPlayer.cs` each have **their own** `Meta` class holding only the
   `.json` fields that file needs. A new field has to be added to the class that uses it. The player reads the
   event times, positions and sizes; `event_speeds` is exported for users and is not read by the player.
@@ -555,6 +600,7 @@ Use these as orders of magnitude and as a baseline when you change something. Bl
 | `RBD Connected Faces`, inside faces paired at `Max Pairing Distance` 1 mm / 2 mm | concrete 60 pieces: 431 / 432 of 432 (one corner at a T-junction is 1.01 mm from its partner); glass, concrete 300 and 200 with Detail 0.02 / 0.05, wood with Detail: all at both |
 | `RBD Disconnected Faces`, glass 66 pieces, per frame | at most 36 ms including the frame change; faces apart at frame 60: 248 of 358 |
 | `Distance Threshold` 0 / 2 mm / 2 cm / 100 m, glass at frame 60 | 358 / 248 / 230 / 0 faces apart. At 2 mm, 4 faces come apart and close again over 60 frames (glued pieces moving a little) |
+| Cut faces in the exports, glass 66 pieces, 510 faces (358 paired), 60 frames | `Reveal` 0.16 s: 250 shown from a later frame, 108 never (left out); equal to the viewport's first frame apart on all 510. Alembic with `Constant Topology` 2.4 s, 2.9 MB: every frame read back has the viewport's faces with the right material, one topology. FBX 2.7 s, 133 bones (66 for faces); every frame read back within 0.03 mm. Merged at 1 cm: 94 bones; 3 dropped faces between merged pieces open by more than 2 mm in the viewport. VAT decoded with the shader's rule: within 0.02 mm |
 
 Unity 6000.0 (URP, linear colour, Direct3D 11), a 40-piece, 48-frame export, 300 vertices compared with Blender:
 
@@ -577,13 +623,18 @@ Unity 6000.0 (URP, linear colour, Direct3D 11), a 40-piece, 48-frame export, 300
 - Only the Wind and Force field types were measured; the others go through the same path untested.
 - Unity was checked on one version and one render pipeline (URP); Unreal was not checked.
 - No fracturing during the simulation, no chipping.
-- `RBD Disconnected Faces` changes the mesh per frame only in the viewport and in Alembic. FBX and VAT export
-  the frozen pieces; there `Merge Unbroken Pieces` removes the cut faces that never open, but a face cannot
-  appear at the frame its crack opens.
+- FBX and VAT show a cut face from the first frame it is apart and keep it shown; the viewport hides a face
+  that closes again (4 of 358 on the glass test). The export uses the node's `Distance Threshold` (the typed
+  value; a wired one counts as the default 2 mm) but not its `Selection`, and finds only Disconnected Faces nodes placed directly in a modifier's tree (like the solver).
+- In the FBX the scale keys of a face bone are linear, so an engine grows the faces from a point over the
+  frame before they open; the VAT shader shows them at once, on the integer frame.
+- `Merge Unbroken Pieces` drops the cut faces between merged pieces even where they part by more than the
+  Disconnected Faces threshold but less than the merge tolerance; the merged export has no gap there.
 - Mode `Faces` pairs a face with one piece only. A face that lies against two pieces stays unpaired (always
   visible); `Face Corners` pairs it.
 - The middle of a face is checked at one point, its centre: an opening off the centre is not seen. A concave
   face whose centre lies off the face (an L shape) is not paired.
-- Alembic export writes no face sets (`face_sets` is off in `export.export_alembic`): read back, every face has
-  the same material. With face sets on and the file read back in Blender, faces that appear after the first
-  frame (cut faces shown by Disconnected Faces) all get a material of the first frame. Measured on `04_glass`.
+- Alembic export with `Constant Topology` keeps the hidden faces as points: the file has every cut face on
+  every frame. A Disconnected Faces node in a nested group, or
+  one whose `Constant Topology` is wired, is not switched, and its faces that appear later get a first-frame
+  material.

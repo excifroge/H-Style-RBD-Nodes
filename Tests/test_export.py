@@ -293,7 +293,8 @@ try:
         longest = max(len(line) for line in fh)
         fh.seek(0)
         n_lines = sum(1 for _ in fh)
-    c.check("json_stays_readable", n_lines < 80 and longest > 200, [n_lines, longest])
+    # one field per line, long arrays on one line (80 lines since the cut face fields came in)
+    c.check("json_stays_readable", n_lines < 100 and longest > 200, [n_lines, longest])
     # the files for Unity are not part of the extension: an export is its four files and says where the others are
     c.check("export_is_four_files", sorted(os.path.basename(p) for p in info["files"]) == sorted(
         "export_crate" + s for s in ("_pos.exr", "_rot.exr", "_mesh.fbx", ".json")), [os.path.basename(p) for p in info["files"]])
